@@ -1752,19 +1752,18 @@ void feedback_prepare(const ProgLayout& pl) {
         }
         if (!matches_rt || !tex_gpu(r.tex) || r.tex->b.samples > 1 || g_fb_use.count(r.tex)) continue;
         any = true;
-        // Hardware zero-copy feedback loop (VK_EXT_attachment_feedback_loop_layout): safe in-place ONLY when the
-        // draw does not write to the sampled colour attachment (write mask == 0 or the fragment shader declares no
-        // output at that location). Vulkan leaves simultaneous read + write to the same attachment undefined without
-        // an intervening barrier — when a draw both samples and overwrites the same colour attachment (e.g. XC2's
-        // cloud sea composite fs f55686deaf0d98a0 sampling linear depth t437 with bilinear filtering while overwriting
-        // t437.rgb across subdivided quads), AMD RDNA 2 exhibits 128-row CB-tile cross-tile read-after-write hazards
-        // (horizontal dotted dark stripes). Falling through to FbClone + g_fb_valid snapshot reuse takes at most one
-        // copy per render-target batch (reusing the snapshot across consecutive barrier-free draws such as ground
-        // decals) while remaining spec-compliant and race-free.
+        // Hardware zero-copy feedback loop (VK_EXT_attachment_feedback_loop_layout): matches Switch NVN's
+        // ORDER_FRAGMENTS_TILED | INVALIDATE_TEXTURE (0x14) semantics for opaque G-Buffer self-sampling (e.g. Torna's
+        // ~420 per-frame terrain/prop G-Buffer draws with explicit 0x14 barriers between draws, which must stay
+        // zero-copy rather than copying full-screen targets 420 times/frame). When a draw BOTH writes to the
+        // self-sampled colour attachment AND has hardware colour blending enabled on that attachment (e.g. XC2's
+        // cloud sea composite fs f55686deaf0d98a0 sampling linear depth t437 while writing t437.rgb with blend=255
+        // across subdivided quads), AMD RDNA 2 exhibits 128-row CB-tile read-after-write stripes; fall through to
+        // FbClone + g_fb_valid snapshot reuse for blended self-writes while keeping zero-copy for opaque draws.
         static const bool fb_reuse = nxrt::config_get_bool("nvn", "fb_reuse", true);
         if (fb_reuse && device().features().attachment_feedback_loop_layout && tex_has_feedback_loop(r.tex)) {
-            bool writes_self = false;
-            if (!S.rasterizer_discard && S.stage[kFragment]) {
+            bool blended_self_write = false;
+            if (!S.rasterizer_discard && S.stage[kFragment] && S.color.blend_enable_mask != 0) {
                 uint32_t fs_out_mask = 0;
                 for (const ShaderIo& o : S.stage[kFragment]->refl.outputs) {
                     const uint32_t count = o.array ? o.array : 1;
@@ -1775,13 +1774,15 @@ void feedback_prepare(const ProgLayout& pl) {
                 }
                 for (uint32_t i = 0; i < S.ncolor && i < 8; ++i) {
                     if (!shares_image(r.tex, S.color_tex[i].get())) continue;
-                    if (((S.chmask.mask[i] & 0xfu) != 0) && ((fs_out_mask >> i) & 1u)) {
-                        writes_self = true;
+                    if (((S.color.blend_enable_mask >> i) & 1u) != 0 &&
+                        ((S.chmask.mask[i] & 0xfu) != 0) &&
+                        ((fs_out_mask >> i) & 1u)) {
+                        blended_self_write = true;
                         break;
                     }
                 }
             }
-            if (!writes_self) {
+            if (!blended_self_write) {
                 for (uint32_t i = 0; i < S.ncolor; ++i) {
                     if (shares_image(r.tex, S.color_tex[i].get())) g_color_feedback |= (1u << i);
                 }
