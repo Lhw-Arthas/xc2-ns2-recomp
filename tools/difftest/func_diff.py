@@ -169,7 +169,7 @@ def closure_of(addr, funcs, cap=3):
     return walk(addr, set(), 0)
 
 
-def census(lift_dir, pool, allow_ctl=False, allow_vec=False, closure=False):
+def census(lift_dir, pool, allow_ctl=False, allow_vec=False, closure=False, depth=3):
     """-> ([(file, addr, start_line, end_line, statements, targets)], {addr: (file, a, b, text)}).
 
     closure=False: leaf functions only - nothing to call.
@@ -188,7 +188,7 @@ def census(lift_dir, pool, allow_ctl=False, allow_vec=False, closure=False):
         if closure:
             if not targets:
                 continue
-            full = closure_of(a, funcs)
+            full = closure_of(a, funcs, depth)
             if full is None:
                 continue
             targets = tuple(sorted(full - {a}))
@@ -261,6 +261,7 @@ def main():
     ap.add_argument('--allow-vec', action='store_true', help='allow vector registers')
     ap.add_argument('--closure', action='store_true',
                     help='also test functions that call leaves: the callee is extracted and both sides run it')
+    ap.add_argument('--depth', type=int, default=3, help='how deep the extracted call tree may go (with --closure)')
     ap.add_argument('--n', type=int, default=20)
     ap.add_argument('--seed', type=int, default=1)
     ap.add_argument('--work', default=os.path.join(REPO, 'work', 'difftest-func'))
@@ -270,8 +271,8 @@ def main():
     os.makedirs(a.work, exist_ok=True)
 
     print('censusing %s (pool %s) ...' % (a.lift, a.pool))
-    pool, all_funcs = census(a.lift, a.pool, a.allow_ctl, a.allow_vec, a.closure)
-    print('  testable pool: %d functions (ctl=%s vec=%s closure=%s)' % (len(pool), a.allow_ctl, a.allow_vec, a.closure))
+    pool, all_funcs = census(a.lift, a.pool, a.allow_ctl, a.allow_vec, a.closure, a.depth)
+    print('  testable pool: %d functions (ctl=%s vec=%s closure=%s depth=%d)' % (len(pool), a.allow_ctl, a.allow_vec, a.closure, a.depth))
     if not pool:
         raise SystemExit('empty pool')
     entries = sample(pool, a.n, a.seed)
