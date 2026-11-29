@@ -14,6 +14,7 @@
 // that nfc:mf:u hands out. "banana" is a StubService by design.
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -808,6 +809,14 @@ constexpr uint32_t kNfpApplicationAreaUnavailable = res(115, 128);
 enum class NfpDeviceState : uint32_t { Initialized, Searching, Found, Removed, Mounted, Unavailable };
 
 struct NfpSession {
+    NfpSession(amiibo::FindController find, amiibo::ScanTag scan)
+        : find(std::move(find)), scan(std::move(scan)) {}
+
+    const amiibo::FindController find;
+    const amiibo::ScanTag scan;
+    std::mutex probe_mutex;
+    std::chrono::steady_clock::time_point probe_expires{};
+    std::wstring controller;
     // Serialize Scan/Stop/Finalize while allowing the worker to publish a tag.
     std::mutex commands;
     std::mutex mutex;
@@ -816,6 +825,18 @@ struct NfpSession {
     std::optional<amiibo::Tag> tag;
     ServiceEvent activate, deactivate, available;
     std::jthread worker; // Joins before the state and events are destroyed.
+
+    std::wstring controller_path() {
+        using Clock = std::chrono::steady_clock;
+        std::lock_guard lock(probe_mutex);
+        if (Clock::now() >= probe_expires) {
+            // Cache both a match and an empty result. The guest may poll even
+            // without a controller, and StartDetection shares ListDevices' probe.
+            controller = find();
+            probe_expires = Clock::now() + std::chrono::seconds(1);
+        }
+        return controller;
+    }
 
     void stop(bool finalize = false) {
         worker.request_stop();
@@ -841,14 +862,14 @@ struct NfpSession {
                 return kNfpWrongDeviceState;
             }
         }
-        const auto path = amiibo::find_controller();
+        const auto path = controller_path();
         if (path.empty()) return kNfpNoDevice;
         stop();
         std::lock_guard lock(mutex);
         deactivate.clear();
         device = NfpDeviceState::Searching;
         worker = std::jthread([this, path](std::stop_token stop) {
-            auto scanned = amiibo::scan(path, stop);
+            auto scanned = scan(path, stop);
             std::lock_guard lock(mutex);
             if (stop.stop_requested()) return;
             if (!scanned) {
@@ -876,9 +897,11 @@ uint32_t nfp_write_info(Request& req, const std::array<uint8_t, Size>& info) {
     return 0;
 }
 
-std::shared_ptr<Service> make_nfp_user() {
-    return make_iface("nn::nfp::detail::IUser", [](Service& s) {
-        auto session = std::make_shared<NfpSession>();
+} // namespace
+
+std::shared_ptr<Service> amiibo::make_nfp_user(FindController find, ScanTag scan) {
+    auto session = std::make_shared<NfpSession>(std::move(find), std::move(scan));
+    return make_iface("nn::nfp::detail::IUser", [session](Service& s) {
         s.add_cmd(0, "Initialize", [session](Request&, Response&) -> uint32_t {
             std::lock_guard lock(session->mutex);
             session->initialized = true;
@@ -890,11 +913,15 @@ std::shared_ptr<Service> make_nfp_user() {
             return 0;
         });
         s.add_cmd(2, "ListDevices", [session](Request& req, Response& rsp) -> uint32_t {
-            std::lock_guard lock(session->mutex);
             const auto buffer = req.out_buf(0);
             zero_buffer(buffer);
-            const bool found = session->initialized && buffer.addr && buffer.size >= sizeof(kNfpPlayerOne)
-                && !amiibo::find_controller().empty();
+            bool initialized;
+            {
+                std::lock_guard lock(session->mutex);
+                initialized = session->initialized;
+            }
+            const bool found = initialized && buffer.addr && buffer.size >= sizeof(kNfpPlayerOne)
+                && !session->controller_path().empty();
             if (found) std::memcpy(buf_mut(buffer), &kNfpPlayerOne, sizeof(kNfpPlayerOne));
             rsp.push<int32_t>(found ? 1 : 0);
             return 0;
@@ -916,6 +943,7 @@ std::shared_ptr<Service> make_nfp_user() {
             std::lock_guard lock(session->mutex);
             if (session->device != NfpDeviceState::Found) return kNfpWrongDeviceState;
             const auto target = req.arg<uint32_t>(12);
+            NXLOG_I("nfp", "Mount target=%u", target);
             if (req.arg<uint32_t>(8) != 0 || target < 1 || target > 3) return kNfpInvalidArgument;
             if (target == 2) return kNfpWrongDeviceState;  // A RAM-only mount needs decrypted data.
             session->device = NfpDeviceState::Mounted;
@@ -995,6 +1023,8 @@ std::shared_ptr<Service> make_nfp_user() {
         s.add_cmd(25, "StartDetectionWithFilter", start);
     });
 }
+
+namespace {
 
 // IUserManager of nfc:user, nfc:mf:u and nfp:user: CreateUserInterface returns the user object for that service. The nfc:mf:u
 // IUser has no command table here (its ids are not in the sources read), so its commands answer kStubService.
@@ -1264,7 +1294,11 @@ void register_misc() {
     add("irs", [] { return make_irs(); });
     add("nfc:user", [] { return make_user_manager("nn::nfc::detail::IUserManager", &make_nfc_user); });
     add("nfc:mf:u", [] { return make_user_manager("nn::nfc::mifare::detail::IUserManager", &make_mifare_user); });
-    add("nfp:user", [] { return make_user_manager("nn::nfp::detail::IUserManager", &make_nfp_user); });
+    add("nfp:user", [] {
+        return make_user_manager("nn::nfp::detail::IUserManager", [] {
+            return amiibo::make_nfp_user(amiibo::find_controller, amiibo::scan);
+        });
+    });
     add("ectx:aw", [] { return make_ectx(); });
     add("pcm", [] { return make_iface("pcm", [](Service&) {}); });
     add("banana", [] { return std::make_shared<BananaService>(); });
