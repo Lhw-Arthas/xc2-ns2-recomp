@@ -864,5 +864,57 @@ class PayloadVersionTests(unittest.TestCase):
         self.assertIsNone(json.loads(proc.stdout)["version"])
 
 
+class MovedInstallTest(unittest.TestCase):
+    """Issue #95: renaming the install folder left the exefs/romfs junctions pointing at the old absolute path.
+
+    mklink /J stores an absolute target, so after a rename link.exists() is False (the target is gone) while the
+    reparse point itself is still there. The old code therefore tried to create the junction again, mklink failed
+    because the path existed, and setup reported "could not link exefs" - an install that had only been renamed
+    could not be repaired by running it again.
+    """
+
+    def setUp(self):
+        self.setup = load_setup()
+        self.dir = pathlib.Path(tempfile.mkdtemp())
+
+        class Reporter:
+            dry = False
+
+            def log(self, msg):
+                pass
+
+            def note_progress(self, msg):
+                pass
+
+        self.reporter = Reporter()
+
+    @staticmethod
+    def make_dump(base):
+        base = pathlib.Path(base)
+        (base / "dump").mkdir(parents=True)
+        (base / "dump" / "main").write_bytes(b"NSO0")
+        return base
+
+    def test_junction_is_repaired_after_the_folder_is_renamed(self):
+        install = self.make_dump(self.dir / "install")
+        self.assertEqual(self.setup.junction(install / "exefs", install / "dump", self.reporter), 0)
+        self.assertTrue((install / "exefs" / "main").is_file())
+
+        moved = self.dir / "renamed"
+        install.rename(moved)
+        self.assertFalse((moved / "exefs" / "main").is_file(), "the junction should be dangling after the rename")
+
+        self.assertEqual(self.setup.junction(moved / "exefs", moved / "dump", self.reporter), 0)
+        self.assertTrue((moved / "exefs" / "main").is_file(), "setup must relink, not fail")
+
+    def test_a_real_folder_is_left_alone(self):
+        install = self.make_dump(self.dir / "install")
+        real = install / "exefs"
+        real.mkdir()
+        (real / "main").write_bytes(b"hand-placed")
+        self.assertEqual(self.setup.junction(real, install / "dump", self.reporter), 0)
+        self.assertEqual((real / "main").read_bytes(), b"hand-placed")
+
+
 if __name__ == "__main__":
     unittest.main()

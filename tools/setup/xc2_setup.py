@@ -1776,9 +1776,34 @@ def step_link_package(r, repo, install, zig, rtlib, jobs):
         stamp.write_text(json.dumps(sig), encoding="utf-8")
     return r.end_step("link", started, True)
 
+def _is_reparse_point(p):
+    """True for a junction or a symlink. `exists()» cannot tell a broken one from nothing at all."""
+    try:
+        st = Path(p).lstat()
+    except OSError:
+        return False
+    return bool(getattr(st, "st_file_attributes", 0) & 0x400)   # FILE_ATTRIBUTE_REPARSE_POINT
+
+
 def junction(link, target, r):
-    if link.exists() or link.is_symlink():
-        return 0
+    # A moved install leaves these junctions pointing at the old absolute path (mklink /J stores an absolute target).
+    # `link.exists()» is then False - the target is gone - and `is_symlink()» is False, because a junction is not a
+    # symlink, so the old code went on to mklink and that failed: the reparse point was still there. Setup then said
+    # "could not link exefs" and could not repair an install that had only been renamed (issue #95).
+    if link.exists() and not _is_reparse_point(link):
+        return 0                                    # a real folder (a dump placed there by hand): leave it alone
+    if _is_reparse_point(link):
+        try:
+            same = os.path.normcase(os.path.realpath(link)) == os.path.normcase(os.path.realpath(target))
+        except OSError:
+            same = False
+        if same:
+            return 0
+        if not r.dry:
+            try:
+                link.rmdir()                        # removes the junction, never what it points at
+            except OSError:
+                pass
     r.log("  linking %s -> %s" % (link, target))
     if r.dry:
         return 0
