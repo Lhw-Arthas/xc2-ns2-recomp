@@ -107,6 +107,7 @@ on one side and a `UcError` on the other, so "both faulted" is the only fair rea
 |---|---|---|---|---|
 | `--n 20` (seed 1) | 768 | **20** | 0 | 0 |
 | `--n 500` (seed 2) | 768 | **500** | 0 | 0 |
+| `--n 500 --allow-ctl` (seed 5) | 775 | **500** | 0 | 0 |
 
 ### Pool 2: guest memory (`--pool mem`)
 
@@ -121,6 +122,24 @@ shows up even when no register changes.
 | `--n 20` (seed 3) | 3,058 | **17** | 0 | 3 |
 | `--n 500` (seed 3) | 3,058 | **460** | 0 | 40 |
 | `--n 500` (seed 4) | 3,058 | **469** | 0 | 31 |
+| `--n 500 --allow-ctl --allow-vec` (seed 5) | 4,744 | **455** | 0 | 45 |
+| `--n 500 --allow-ctl --allow-vec` (seed 6) | 4,744 | **457** | 0 | 43 |
+
+### Widening the pool: control flow and vectors
+
+The two filters that keep the state small - no control flow, no vector registers - were also what kept the pool small.
+Both can be dropped, and dropping them was worth more than any of the call-graph work:
+
+| filters | pool |
+|---|---|
+| no vector, straight-line, memory allowed | 3,058 |
+| no vector, control flow allowed | 4,069 |
+| vector allowed too | **4,744** |
+
+**Control flow** needs one guard: a function with a *backward* branch is a loop, the reference would stop at its
+instruction budget but the host has no such thing and would hang, so `has_backward_jump()` keeps those out. Forward
+branches, conditional branches and resolved jump tables all run on both sides. **Vector registers** are safe because
+`Ctx` carries them and both sides compare all 128 bits of all 32 of them - the original exclusion was over-cautious.
 
 The skips are cases where **both** sides faulted, at an address that is neither in the window nor in the image - a
 value the function loaded and used as a pointer, which in the real game is set up at run time. 40/500 is the price of

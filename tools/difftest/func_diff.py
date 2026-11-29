@@ -63,7 +63,22 @@ MEM_RE = re.compile(r'\b(rd8|rd16|rd32|rd64|rdv|wr8|wr16|wr32|wr64|wrv|stx8|stx1
 VEC_RE = re.compile(r'c->v\[')
 
 
-def census(lift_dir, pool):
+def has_backward_jump(body):
+    """A loop. The reference stops at its instruction budget, but the host has no such thing - it would hang - so a
+    function with a backward branch is out until there is a step budget on that side too."""
+    label_line = {}
+    for i, l in enumerate(body.splitlines()):
+        m = re.match(r'L_([0-9a-f]+):', l.strip())
+        if m:
+            label_line[m.group(1)] = i
+    for i, l in enumerate(body.splitlines()):
+        for t in re.findall(r'goto L_([0-9a-f]+);', l):
+            if label_line.get(t, 10 ** 9) <= i:
+                return True
+    return False
+
+
+def census(lift_dir, pool, allow_ctl=False, allow_vec=False):
     """-> [(file, addr, start_line, end_line, statements)] for the requested pool."""
     out = []
     for name in sorted(f for f in os.listdir(lift_dir) if f.endswith('.cpp')):
@@ -77,14 +92,19 @@ def census(lift_dir, pool):
             m = re.search(r'void (f_[0-9a-f]+)\(Ctx \*__restrict c\)', body[0])
             if not m:
                 continue
-            if CALL_RE.search(text) or VEC_RE.search(text):
+            if CALL_RE.search(text):
+                continue
+            if not allow_vec and VEC_RE.search(text):
                 continue
             has_mem = bool(MEM_RE.search(text))
             if pool == 'pure' and has_mem:
                 continue
             if pool == 'mem' and not has_mem:
                 continue
-            if 'goto ' in text or 'switch (' in text or 'while (' in text:
+            if not allow_ctl:
+                if 'goto ' in text or 'switch (' in text or 'while (' in text:
+                    continue
+            elif has_backward_jump(text):
                 continue
             stmts = sum(1 for l in body if l.strip().endswith(';') and not l.strip().startswith('c->fn =') and l.strip() != 'return;')
             if stmts < 2:
@@ -140,6 +160,8 @@ def main():
     ap.add_argument('--lift', default=os.path.join(REPO, 'xc2', 'build', '301', 'lift', 'main'))
     ap.add_argument('--module', default='main')
     ap.add_argument('--pool', choices=['pure', 'mem'], default='pure')
+    ap.add_argument('--allow-ctl', action='store_true', help='allow control flow (no backward branches: no loops)')
+    ap.add_argument('--allow-vec', action='store_true', help='allow vector registers')
     ap.add_argument('--n', type=int, default=20)
     ap.add_argument('--seed', type=int, default=1)
     ap.add_argument('--work', default=os.path.join(REPO, 'work', 'difftest-func'))
@@ -149,8 +171,8 @@ def main():
     os.makedirs(a.work, exist_ok=True)
 
     print('censusing %s (pool %s) ...' % (a.lift, a.pool))
-    pool = census(a.lift, a.pool)
-    print('  testable pool: %d functions' % len(pool))
+    pool = census(a.lift, a.pool, a.allow_ctl, a.allow_vec)
+    print('  testable pool: %d functions (ctl=%s vec=%s)' % (len(pool), a.allow_ctl, a.allow_vec))
     if not pool:
         raise SystemExit('empty pool')
     entries = sample(pool, a.n, a.seed)
