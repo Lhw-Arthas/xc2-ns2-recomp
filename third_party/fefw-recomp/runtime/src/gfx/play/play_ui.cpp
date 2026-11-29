@@ -1427,8 +1427,10 @@ void tab_controls(UiHost& host, const LiveStatus& live, Page& p, float bottom_h)
                         &ps_idx, kPromptZh, kPromptEn, 4, false, true)) {
             static const PromptStyle kMap[] = {PromptStyle::Auto, PromptStyle::Switch, PromptStyle::Xbox, PromptStyle::PlayStation};
             p.edit.prompts.style = kMap[ps_idx];
+            p.edit.pad.label_abxy = false;
             Settings cur = host.settings();
             cur.prompts.style = p.edit.prompts.style;
+            cur.pad.label_abxy = false;
             host.apply(cur);
         }
     }

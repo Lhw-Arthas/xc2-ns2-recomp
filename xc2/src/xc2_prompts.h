@@ -16,6 +16,9 @@ void set_main_base(uint64_t main_base);
 // Publish the active controller kind from LiveInput (matches nxrt::input::PadKind: 0=Other, 1=Xbox, 2=PlayStation, 3=Switch, -1=none).
 void note_pad_kind(int pad_kind);
 
+// True once tick() has run at least once (false in headless runs or before the first HUD frame).
+bool is_active();
+
 // True when Xbox/PlayStation South<->East confirm/cancel swap is active (outside the weapon-drawn battle stance);
 // Switch is always false.
 bool swap_confirm_active();

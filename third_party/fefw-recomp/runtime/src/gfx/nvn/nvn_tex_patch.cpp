@@ -233,63 +233,96 @@ void unpack_rgb565(uint16_t c, int out[3]) {
 
 void encode_bc3_block(const uint8_t* rgba, uint32_t stride_px, uint8_t out[16]) {
     uint8_t a_min = 255, a_max = 0;
-    int r_min = 255, g_min = 255, b_min = 255;
-    int r_max = 0, g_max = 0, b_max = 0;
-    bool any_vis = false;
+    uint8_t mid_min = 255, mid_max = 0;
+    bool has_mid = false;
+    int vis_idx[16];
+    int n_vis = 0;
     uint8_t px[16][4];
     for (uint32_t y = 0; y < 4; ++y) {
         for (uint32_t x = 0; x < 4; ++x) {
             const uint8_t* p = rgba + (static_cast<size_t>(y) * stride_px + x) * 4;
-            const size_t i = static_cast<size_t>(y) * 4 + x;
+            const int i = static_cast<int>(y * 4 + x);
             px[i][0] = p[0]; px[i][1] = p[1]; px[i][2] = p[2]; px[i][3] = p[3];
             if (p[3] < a_min) a_min = p[3];
             if (p[3] > a_max) a_max = p[3];
-            if (p[3] > 8) {
-                any_vis = true;
-                if (p[0] < r_min) r_min = p[0];
-                if (p[1] < g_min) g_min = p[1];
-                if (p[2] < b_min) b_min = p[2];
-                if (p[0] > r_max) r_max = p[0];
-                if (p[1] > g_max) g_max = p[1];
-                if (p[2] > b_max) b_max = p[2];
+            if (p[3] > 0 && p[3] < 255) {
+                has_mid = true;
+                if (p[3] < mid_min) mid_min = p[3];
+                if (p[3] > mid_max) mid_max = p[3];
             }
+            if (p[3] > 8) vis_idx[n_vis++] = i;
         }
     }
-    // Alpha block (8-value interpolated ramp: a0 > a1)
-    uint8_t a0 = a_max, a1 = a_min;
-    if (a0 == a1) {
-        out[0] = a0; out[1] = a1;
+    // Alpha block: choose the lower-error of 8-value ramp (a0 > a1) and 6-value ramp with exact 0/255 (a0 <= a1).
+    if (a_max == a_min) {
+        out[0] = a_max; out[1] = a_min;
         std::memset(out + 2, 0, 6);
     } else {
-        uint8_t pal[8];
-        pal[0] = a0; pal[1] = a1;
-        for (int k = 1; k <= 6; ++k) pal[k + 1] = static_cast<uint8_t>(((7 - k) * a0 + k * a1 + 3) / 7);
-        uint64_t abits = 0;
-        for (int i = 0; i < 16; ++i) {
-            int best = 0, best_d = 9999;
-            for (int k = 0; k < 8; ++k) {
-                const int d = std::abs(int(px[i][3]) - int(pal[k]));
-                if (d < best_d) { best_d = d; best = k; }
+        auto eval_alpha = [&](uint8_t e0, uint8_t e1, uint64_t& bits) -> int {
+            uint8_t pal[8];
+            pal[0] = e0;
+            pal[1] = e1;
+            if (e0 > e1) {
+                for (int k = 1; k <= 6; ++k) pal[k + 1] = static_cast<uint8_t>(((7 - k) * e0 + k * e1) / 7);
+            } else {
+                for (int k = 1; k <= 4; ++k) pal[k + 1] = static_cast<uint8_t>(((5 - k) * e0 + k * e1) / 5);
+                pal[6] = 0;
+                pal[7] = 255;
             }
-            abits |= static_cast<uint64_t>(best) << (3 * i);
+            bits = 0;
+            int err = 0;
+            for (int i = 0; i < 16; ++i) {
+                int best = 0, best_d = 9999;
+                for (int k = 0; k < 8; ++k) {
+                    const int d = std::abs(int(px[i][3]) - int(pal[k]));
+                    if (d < best_d) { best_d = d; best = k; }
+                }
+                err += best_d * best_d;
+                bits |= static_cast<uint64_t>(best) << (3 * i);
+            }
+            return err;
+        };
+        uint8_t best_a0 = a_max, best_a1 = a_min;
+        uint64_t best_abits = 0;
+        int best_err = eval_alpha(a_max, a_min, best_abits);
+        if (has_mid && (a_min == 0 || a_max == 255)) {
+            uint64_t bits6 = 0;
+            const int err6 = eval_alpha(mid_min, mid_max, bits6);
+            if (err6 < best_err) {
+                best_a0 = mid_min;
+                best_a1 = mid_max;
+                best_abits = bits6;
+            }
         }
-        out[0] = a0; out[1] = a1;
-        for (int b = 0; b < 6; ++b) out[2 + b] = static_cast<uint8_t>((abits >> (8 * b)) & 0xFFu);
+        out[0] = best_a0; out[1] = best_a1;
+        for (int b = 0; b < 6; ++b) out[2 + b] = static_cast<uint8_t>((best_abits >> (8 * b)) & 0xFFu);
     }
-    // Color block (4-color opaque mode: c0 > c1)
-    if (!any_vis) {
+    // Color block (4-color opaque mode: c0 >= c1). Pick the farthest pair among visible pixels so opposing hues
+    // (e.g. red vs blue) get exact endpoints instead of RGB bounding-box corners.
+    if (n_vis == 0) {
         std::memset(out + 8, 0, 8);
         return;
     }
-    uint16_t c0 = pack_rgb565(r_max, g_max, b_max);
-    uint16_t c1 = pack_rgb565(r_min, g_min, b_min);
+    int best_i = vis_idx[0], best_j = vis_idx[0], best_dist = -1;
+    for (int a = 0; a < n_vis; ++a) {
+        for (int b = a + 1; b < n_vis; ++b) {
+            const int ia = vis_idx[a], ib = vis_idx[b];
+            const int dr = int(px[ia][0]) - int(px[ib][0]);
+            const int dg = int(px[ia][1]) - int(px[ib][1]);
+            const int db = int(px[ia][2]) - int(px[ib][2]);
+            const int d = dr * dr + dg * dg + db * db;
+            if (d > best_dist) { best_dist = d; best_i = ia; best_j = ib; }
+        }
+    }
+    uint16_t c0 = pack_rgb565(px[best_i][0], px[best_i][1], px[best_i][2]);
+    uint16_t c1 = pack_rgb565(px[best_j][0], px[best_j][1], px[best_j][2]);
     if (c0 < c1) std::swap(c0, c1);
     int pal[4][3];
     unpack_rgb565(c0, pal[0]);
     unpack_rgb565(c1, pal[1]);
     for (int ch = 0; ch < 3; ++ch) {
-        pal[2][ch] = (2 * pal[0][ch] + pal[1][ch] + 1) / 3;
-        pal[3][ch] = (pal[0][ch] + 2 * pal[1][ch] + 1) / 3;
+        pal[2][ch] = (2 * pal[0][ch] + pal[1][ch]) / 3;
+        pal[3][ch] = (pal[0][ch] + 2 * pal[1][ch]) / 3;
     }
     uint32_t cbits = 0;
     if (c0 != c1) {
@@ -315,18 +348,20 @@ void encode_bc3_block(const uint8_t* rgba, uint32_t stride_px, uint8_t out[16]) 
     out[15] = static_cast<uint8_t>((cbits >> 24) & 0xFFu);
 }
 
-void encode_bc3_rect(uint32_t w, uint32_t h, const uint8_t* rgba, std::vector<uint8_t>& out) {
+}  // namespace
+
+bool encode_bc3_rgba(uint32_t w, uint32_t h, const uint8_t* rgba, std::vector<uint8_t>* out) {
+    if (!rgba || !out || w == 0 || h == 0 || ((w | h) & 3u)) return false;
     const uint32_t bw = w / 4, bh = h / 4;
-    out.resize(static_cast<size_t>(bw) * bh * 16);
+    out->resize(static_cast<size_t>(bw) * bh * 16);
     for (uint32_t by = 0; by < bh; ++by) {
         for (uint32_t bx = 0; bx < bw; ++bx) {
             const uint8_t* src = rgba + (static_cast<size_t>(by * 4) * w + bx * 4) * 4;
-            encode_bc3_block(src, w, out.data() + (static_cast<size_t>(by) * bw + bx) * 16);
+            encode_bc3_block(src, w, out->data() + (static_cast<size_t>(by) * bw + bx) * 16);
         }
     }
+    return true;
 }
-
-}  // namespace
 
 bool texture_patch_rgba(uint32_t id, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t* rgba) {
     if (!rgba || ((x | y | w | h) & 3u) || w == 0 || h == 0) return false;
@@ -342,7 +377,7 @@ bool texture_patch_rgba(uint32_t id, uint32_t layer, uint32_t x, uint32_t y, uin
         opt.allow_opaque_mode6 = 0;
         if (a2b_encode_bc7(w, h, rgba, &opt, enc.data(), enc.size(), nullptr) != A2B_OK) return false;
     } else if (fmt == NVN_FORMAT_RGBA_DXT5 || fmt == NVN_FORMAT_RGBA_DXT5_SRGB) {
-        encode_bc3_rect(w, h, rgba, enc);
+        if (!encode_bc3_rgba(w, h, rgba, &enc)) return false;
     } else {
         return false;
     }

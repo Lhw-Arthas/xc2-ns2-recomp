@@ -588,8 +588,9 @@ struct PromptState {
 
 std::atomic<uint64_t> g_main_base{0};
 std::atomic<int> g_pad_kind{-1};            // -1 none, 0 other, 1 Xbox, 2 PlayStation, 3 Switch
+std::atomic<bool> g_ticked{false};          // true once tick() has run at least once
 std::atomic<bool> g_non_switch{false};      // true when effective style is Xbox or PlayStation
-std::atomic<bool> g_in_battle_stance{false};// true only when in battle AND lead player has weapon drawn (Battle Arts active)
+std::atomic<bool> g_in_battle_stance{false};// true only when lead player has weapon drawn (Battle Arts active)
 
 template <typename T>
 bool safe_read(uint64_t addr, T& out) {
@@ -912,7 +913,7 @@ bool snapshot_original(PromptState& s, TrackedTex& tex) {
     return true;
 }
 
-EffectiveStyle resolve_effective_style(int req_style, int pad_kind) {
+EffectiveStyle resolve_effective_style(int req_style, int pad_kind, bool label_abxy) {
     switch (req_style) {
         case kPromptSwitch:      return kStyleSwitch;
         case kPromptXbox:        return kStyleXbox;
@@ -920,9 +921,10 @@ EffectiveStyle resolve_effective_style(int req_style, int pad_kind) {
         case kPromptAuto:
         default:
             if (pad_kind == 2) return kStylePlayStation;
-            if (pad_kind == 3) return kStyleSwitch;
+            if (pad_kind == 3) return label_abxy ? kStyleXbox : kStyleSwitch;
             if (pad_kind == 1 || pad_kind == 0) return kStyleXbox;
-            return kStyleSwitch;  // no controller detected yet: keep native Switch icons
+            // Legacy [pad] label_abxy = 1 fallback when no explicit prompt style was picked.
+            return label_abxy ? kStyleXbox : kStyleSwitch;
     }
 }
 
@@ -936,16 +938,21 @@ void note_pad_kind(int pad_kind) {
     g_pad_kind.store(pad_kind, std::memory_order_relaxed);
 }
 
+bool is_active() {
+    return g_ticked.load(std::memory_order_relaxed);
+}
+
 bool swap_confirm_active() {
     return g_non_switch.load(std::memory_order_relaxed) && !g_in_battle_stance.load(std::memory_order_relaxed);
 }
 
 void tick() {
+    g_ticked.store(true, std::memory_order_relaxed);
     PromptState& s = state();
     ensure_sigs(s);
 
     const nxrt::play::LivePadConfig pcfg = nxrt::play::live_pad_config();
-    const EffectiveStyle style = resolve_effective_style(pcfg.prompt_style, g_pad_kind.load(std::memory_order_relaxed));
+    const EffectiveStyle style = resolve_effective_style(pcfg.prompt_style, g_pad_kind.load(std::memory_order_relaxed), pcfg.label_abxy);
     bool raw_is_battle = false;
     int weapon_drawn = -1;
     const bool in_battle_stance = read_in_battle_stance(raw_is_battle, weapon_drawn);
@@ -1039,6 +1046,7 @@ void shutdown() {
     s.last_style = -1;
     s.last_swap_ab = -1;
     s.scan_countdown = 0;
+    g_ticked.store(false, std::memory_order_relaxed);
     g_non_switch.store(false, std::memory_order_relaxed);
     g_in_battle_stance.store(false, std::memory_order_relaxed);
 }

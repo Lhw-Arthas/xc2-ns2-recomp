@@ -670,12 +670,16 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
             // Context-aware face mapping synchronized with xc2::prompts:
             // - Outside battle on Xbox/PlayStation: South=Confirm(A), East=Cancel(B), North=X, West=Y.
             // - In battle (and always on Switch): positional diamond (East=A/Special, South=B/Bottom Art/QTE, North=X, West=Y).
+            // - Legacy [pad] label_abxy = 1 fallback: preserved whenever prompts::tick() is inactive (e.g. headless)
+            //   or [prompts] style = switch is explicitly combined with label_abxy = 1, so existing configs never silently lose A=A.
             // Per-button rising-edge latch prevents accidental misfire while holding South/East across battle entry/exit.
+            const bool legacy_label_fallback =
+                pcfg.label_abxy && (!xc2::prompts::is_active() || pcfg.prompt_style == 0);
             auto map_face = [&](bool south, bool east, bool west, bool north) {
                 if (south) any_south = true;
                 if (east)  any_east = true;
-                if (west)  pb |= btn(kBtnY);
-                if (north) pb |= btn(kBtnX);
+                if (west)  pb |= btn(legacy_label_fallback ? kBtnX : kBtnY);
+                if (north) pb |= btn(legacy_label_fallback ? kBtnY : kBtnX);
             };
             if (raw_mode) {
                 map_face(hasr(0), hasr(1), hasr(2), hasr(3));
@@ -710,7 +714,9 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
             if (raw.axes[2] * raw.axes[2] > prx * prx) prx = raw.axes[2];
             { const int v = -raw.axes[3]; if (v * v > pry * pry) pry = v; }
         }
-        const bool want_swap_ab = xc2::prompts::swap_confirm_active();
+        const bool legacy_label_fallback =
+            pcfg.label_abxy && (!xc2::prompts::is_active() || pcfg.prompt_style == 0);
+        const bool want_swap_ab = xc2::prompts::swap_confirm_active() || legacy_label_fallback;
         if (any_south) {
             if (!prev_south) south_swap_latch = want_swap_ab;
             pb |= btn(south_swap_latch ? kBtnA : kBtnB);
