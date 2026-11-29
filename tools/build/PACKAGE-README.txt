@@ -45,9 +45,10 @@ written, moved or deleted: your save, your mods, your shader cache and your dump
 stay exactly where they are. That is what app/ is for: an upgrade cannot cost you
 a save.
 
-Update through the launcher. Unpacking a new zip on top of an install that
-already has app/ does not replace app/, so the old copy would keep running:
-delete app/ and start the launcher again, and it moves the new files in.
+Update through the launcher. If you unpack a newer zip on top of this folder
+instead, the launcher notices it on the next start - it compares the package's
+PAYLOAD-VERSION with the marker inside app/ - and replaces app/ with the new
+files. Unpacking the same version again just clears the leftover copy away.
 
 xc2_rt.dll and the five FFmpeg DLLs also sit at the root, beside xc2_boot.exe:
 Windows loads them from the game's own folder, so Set up copies them out of

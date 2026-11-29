@@ -63,6 +63,11 @@ if ($Mode -eq 'package') {
     # The bundled overlay face: without it a machine with no Chinese or Korean system font draws '?' for every HUD
     # string taken from the game's message tables (overlay.cpp).
     Need (Join-Path 'fonts' 'SourceHanSansSC-Regular.otf')
+    # The version of this payload (#92 phase 2). The launcher compares it with the marker inside app/, which is how a
+    # package unpacked by hand over an existing install replaces app/ instead of being silently ignored.
+    Need 'PAYLOAD-VERSION'
+    $pv = (Get-Content -LiteralPath (Join-Path $Path 'PAYLOAD-VERSION') -Raw).Trim()
+    if ($pv) { Ok ('payload version ' + $pv) } else { Fail 'PAYLOAD-VERSION is empty' }
 } elseif (Test-Path -LiteralPath (Join-Path $Path (P 'runtime\avcodec-63.dll'))) {
     # An install made from a package that carries them must have them beside the exe: that is where Windows looks,
     # and an in-place upgrade used to leave them behind (0xC0000135, issue #2).

@@ -560,6 +560,18 @@ def package_payload_dirs():
 # The progress marker of a migration in flight, inside the folder we own (<app>), never at the install root.
 LAYOUT_MARKER = ".migrating"
 
+# The payload version (#92 phase 2, the second gap). make-package.ps1 writes PAYLOAD-VERSION at the package root;
+# the run that moves the payload into app/ records the same number in <app>/.payload. A launcher holding a newer
+# zip can therefore tell "app/ is the older program" from "app/ is what this zip carries" and replace it, instead
+# of leaving the old program in place with no way to notice. Both files are plain text on purpose: a player who
+# unpacks a zip by hand can read them, and a package built before this feature simply has neither.
+PAYLOAD_VERSION_FILE = "PAYLOAD-VERSION"
+PAYLOAD_MARKER = ".payload"
+
+# What the last ensure_app_layout() call in this process recorded in <app>/.payload, or None when it wrote nothing
+# (the install was already in app/, or the marker could not be written). --migrate-layout reports it as "version".
+PAYLOAD_MARKER_WRITTEN = None
+
 
 def _read_layout_marker(app):
     """The marker of a migration that was interrupted, or None when there is none.
@@ -596,6 +608,48 @@ def _clear_layout_marker(app):
             (Path(app) / name).unlink()
         except OSError:
             pass
+
+
+def read_package_version(root):
+    """The version make-package.ps1 wrote at the package root, or None when this package carries none.
+
+    One ASCII line, trimmed. A package built before this feature has no file at all and an unreadable one must not
+    fail a setup, so both come back as None: that means "older than this feature", the direction the launcher
+    treats as the older payload. "unknown" is a real answer (a build whose version could not be read) and is
+    returned as it is; whether a string compares as a version is the caller's question, not this one's.
+    """
+    try:
+        text = (Path(root) / PAYLOAD_VERSION_FILE).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    text = text.strip()
+    return text or None
+
+
+def write_payload_marker(app, version, source, r=None):
+    """Record the payload version that lives in app/, atomically, and return the version or None.
+
+    <app>/.payload is JSON {"version", "written", "from"} - written through a .tmp and os.replace() so a run killed
+    mid-write leaves either the previous record or the new one and never half of both. A failure is logged and
+    swallowed on purpose: no marker only means the next run reads app/ as the older payload, which is the safe
+    direction (it replaces app/ rather than trusting something unknown). Nothing here ever touches the payload.
+    """
+    app = Path(app)
+    tmp = app / (PAYLOAD_MARKER + ".tmp")
+    payload = {"version": str(version), "written": now(), "from": str(source)}
+    try:
+        tmp.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, app / PAYLOAD_MARKER)
+    except OSError as exc:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        if r is not None:
+            r.log("  layout: cannot record the payload version in %s (%s); the next run reads app/ as the older copy"
+                  % (app / PAYLOAD_MARKER, exc))
+        return None
+    return str(version)
 
 
 def _payload_dir(path):
@@ -686,11 +740,17 @@ def ensure_app_layout(repo, r=None):
        folder that is already there), re-writing the marker after every rename.
     5. Verify package_tools(app); on success drop the marker, on any failure move this run's folders back, KEEP the
        marker (so the next run finishes the job) and return repo.
+    6. On that success branch only, record the version the package was built with in <app>/.payload. A run that
+       finds app/ already there returns at 2 and never rewrites it: an upgraded install's root can still hold an
+       older PAYLOAD-VERSION, and stamping that over the newer record is exactly the silent-old-program failure
+       the marker exists to end.
 
     Only the five folders of package_payload_dirs() ever move: fonts/, upscalers/, voice_subtitles/, licenses/,
     shader_cache/ and every player file stay at the root (the runtime finds fonts/ and upscalers/ beside the exe),
     and a junction is skipped rather than renamed. Idempotent: a second run finds nothing to do and says nothing.
     """
+    global PAYLOAD_MARKER_WRITTEN
+    PAYLOAD_MARKER_WRITTEN = None    # "written by this call" is what --migrate-layout reports
     repo = Path(repo)
     app = repo / "app"
 
@@ -769,6 +829,9 @@ def ensure_app_layout(repo, r=None):
     if package_tools(app) is None:
         return roll_back("the payload in %s is incomplete" % app)
     _clear_layout_marker(app)
+    # 6. Record which version now lives in app/, so the launcher can tell this payload from the one in the next zip.
+    # Only here: every path above returned without touching a marker that is already there.
+    PAYLOAD_MARKER_WRITTEN = write_payload_marker(app, read_package_version(repo) or "unknown", "flat", r)
     if moved:
         say("  layout: moved %s into app/ (player data, fonts/, licenses/ and shader_cache/ stay at the root)"
             % ", ".join(moved))
@@ -2639,7 +2702,11 @@ def main():
         # still runs that way, which is why the launcher reads ok=false as "stay in the legacy layout".
         ok = (package_tools(repo / "app") is not None
               or (repo.name.lower() == "app" and package_tools(repo) is not None))
-        out = {"repo": repo_arg, "app": str(payload), "moved": moved, "ok": ok}
+        # "version" is what this run recorded in <app>/.payload, or None when it recorded nothing (the install was
+        # already migrated, or the marker could not be written). Added field only: the Rust side reads the answer
+        # with serde(default), so an older launcher sees the same object it always did.
+        out = {"repo": repo_arg, "app": str(payload), "moved": moved, "ok": ok,
+               "version": PAYLOAD_MARKER_WRITTEN}
         if not ok:
             if package_tools(repo) is not None:
                 out["reason"] = "the payload is still in the flat layout: the migration did not finish"
