@@ -60,7 +60,7 @@ fn load_config(app: &AppHandle) -> Config {
     config_path(app).ok().and_then(|p| fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
-fn exe_dir() -> PathBuf {
+pub(crate) fn exe_dir() -> PathBuf {
     // an AppImage runs from a temporary mount: the package is the folder the .AppImage file is in
     #[cfg(target_os = "linux")]
     if let Some(d) = std::env::var_os("APPIMAGE").map(PathBuf::from).and_then(|p| p.parent().map(|d| d.to_path_buf())) {
@@ -69,12 +69,129 @@ fn exe_dir() -> PathBuf {
     std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// The folder a migrated package install keeps its program files in: <install root>/app (#92 phase 2). The root itself
+/// stays the player's: xc2_boot.exe, its DLLs, fonts/, upscalers/, shader_cache/, save/, build/ and nxrt.ini never move.
+pub fn app_dir(root: &Path) -> PathBuf {
+    root.join("app")
+}
+
+/// The package's own interpreter under `tools/`, when the payload carries one: tools/python/python.exe (Windows) or
+/// tools/python/bin/python3 (Linux), the same two paths `setup::package_python` picks from. A payload without one is a
+/// checkout, or a package that is not complete.
+fn payload_python(payload: &Path) -> Option<PathBuf> {
+    let python = payload.join("tools").join("python");
+    let exe = python.join("python.exe");
+    if exe.is_file() {
+        return Some(exe);
+    }
+    let linux = python.join("bin").join("python3");
+    linux.is_file().then_some(linux)
+}
+
+/// The folder holding the package's payload (tools/python, runtime/, engine/, xc2/, third_party/): <install root>/app once
+/// the install has been migrated, the install root itself for an install from before that, and the checkout in a checkout.
+pub(crate) fn payload_root(root: &Path) -> PathBuf {
+    let app = app_dir(root);
+    if payload_python(&app).is_some() {
+        app
+    } else {
+        root.to_path_buf()
+    }
+}
+
 /// The release package's folder, when the launcher runs in one: the tools it carries are what makes the package
 /// portable. A checkout has no tools/python next to the exe, so this stays None there and everything below takes the
-/// build-it-here path instead.
+/// build-it-here path instead. Two probes: the payload root first (a migrated install), then the install root (an install
+/// from before #92 phase 2, or a zip unpacked by hand).
 fn package_tools() -> Option<PathBuf> {
-    let tools = exe_dir().join("tools");
-    tools.join("python").join("python.exe").is_file().then_some(tools)
+    let root = exe_dir();
+    for dir in [payload_root(&root), root] {
+        if payload_python(&dir).is_some() {
+            return Some(dir.join("tools"));
+        }
+    }
+    None
+}
+
+/// What the one-time layout migration at startup found (#92 phase 2).
+struct Layout {
+    /// the folder the payload is in now: <install>/app, or the install root when nothing was migrated
+    payload: PathBuf,
+    /// the engine moved the 5 payload folders into app/
+    migrated: bool,
+    /// what to log; empty when there was nothing to do
+    note: String,
+}
+
+/// The engine's `--migrate-layout` answer: `{"repo": ..., "app": ..., "moved": [...], "ok": bool}`, with a `reason`
+/// when `ok` is false. `repo` is the value that was passed in, `app` the payload root that is in effect afterwards.
+#[derive(Deserialize, Debug)]
+struct MigrateReport {
+    #[serde(default)]
+    moved: Vec<String>,
+    #[serde(default)]
+    ok: bool,
+    /// why it stayed flat (only with ok = false)
+    #[serde(default)]
+    reason: String,
+}
+
+fn parse_migrate_report(text: &str) -> Option<MigrateReport> {
+    serde_json::from_str(text.trim()).ok()
+}
+
+/// Runs the package's own `<root>/engine/xc2_setup.py --migrate-layout --repo <root>` with the package's own interpreter.
+/// The engine does the moving (it owns the payload layout); this only starts it and reads its answer.
+fn migrate_layout(root: &Path, python: &Path) -> Result<MigrateReport, String> {
+    let engine = root.join("engine").join("xc2_setup.py");
+    if !engine.is_file() {
+        return Err(format!("there is no setup engine at {}", engine.display()));
+    }
+    let mut c = std::process::Command::new(python);
+    c.arg("-u").arg(&engine).arg("--migrate-layout").arg("--repo").arg(root).current_dir(root).stdin(std::process::Stdio::null());
+    setup::quiet(&mut c);
+    let out = c.output().map_err(|e| format!("cannot run {}: {e}", python.display()))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    // a failed migration still prints its answer (exit 2): read that first, so the log says why it stayed flat
+    if let Some(report) = parse_migrate_report(&text) {
+        return Ok(report);
+    }
+    if !out.status.success() {
+        return Err(format!("the migration failed ({}) {}", out.status, String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Err("the migration printed no usable answer".to_string())
+}
+
+/// Moves a package install from before #92 phase 2 into the app/ layout, once, before anything reads a path: the engine
+/// moves the 5 payload folders (runtime, tools, engine, xc2, third_party) into <install>/app and leaves every player file
+/// where it is. Nothing is deleted here, and a failure only logs: the launcher then runs in the old flat layout, which still
+/// works, because package_tools() and payload_root() probe both.
+fn ensure_layout(root: &Path) -> Layout {
+    let app = app_dir(root);
+    if payload_python(&app).is_some() {
+        return Layout { payload: app, migrated: false, note: String::new() }; // already migrated: no work, no noise
+    }
+    let Some(python) = payload_python(root) else {
+        // a checkout, or a package whose payload is broken: nothing to migrate, and nothing to say about it here
+        return Layout { payload: root.to_path_buf(), migrated: false, note: String::new() };
+    };
+    match migrate_layout(root, &python) {
+        Ok(r) if r.ok && payload_python(&app).is_some() => {
+            Layout { payload: app, migrated: true, note: format!("moved {}", r.moved.join(", ")) }
+        }
+        // not a package that can be migrated (a checkout, or a broken one): the flat layout is a legal way to run, so this
+        // is a log line and nothing else
+        Ok(r) => Layout {
+            payload: root.to_path_buf(),
+            migrated: false,
+            note: if r.reason.is_empty() {
+                format!("the engine did not put the payload in {} ({} folders moved)", app.display(), r.moved.len())
+            } else {
+                r.reason
+            },
+        },
+        Err(e) => Layout { payload: root.to_path_buf(), migrated: false, note: e },
+    }
 }
 
 fn is_repo(dir: &Path) -> bool {
@@ -85,10 +202,10 @@ fn is_repo(dir: &Path) -> bool {
 /// The checkout the launcher runs in: the configured one, else the first parent of the launcher's exe that is one.
 fn repo_of(cfg: &Config) -> Option<PathBuf> {
     if package_tools().is_some() {
-        // the release package: the launcher's folder holds tools/, runtime/xc2_rt.lib and xc2/sites even when the
-        // player installs game data into a separate folder (cfg.game_dir); passing cfg.game_dir as --repo would
-        // send xc2_setup.py into checkout mode instead of package mode (#58).
-        return Some(exe_dir());
+        // the release package: the payload root holds tools/, runtime/xc2_rt.lib and xc2/sites even when the player
+        // installs game data into a separate folder (cfg.game_dir); passing cfg.game_dir as --repo would send
+        // xc2_setup.py into checkout mode instead of package mode (#58). Since #92 phase 2 that root is <install>/app.
+        return Some(payload_root(&exe_dir()));
     }
     if !cfg.repo_dir.trim().is_empty() {
         let p = PathBuf::from(cfg.repo_dir.trim());
@@ -121,8 +238,12 @@ fn paths(cfg: &Config) -> Result<setup::Paths, String> {
         if cfg.dump_dir.trim().is_empty() { "Choose your game files first.".to_string() } else { format!("The game files at {} are not usable: {}", cfg.dump_dir, report.errors.join(" ")) }
     })?;
     let game_dir = game_dir_of(cfg, &repo);
+    // the payload root: <install>/app in a package install, the install root before its first migration, the checkout in a
+    // checkout. repo and app hold the same value; game_dir is always the install root (#92 phase 2).
+    let app = if package_tools().is_some() { payload_root(&exe_dir()) } else { repo.clone() };
     Ok(setup::Paths {
         repo,
+        app,
         exefs: PathBuf::from(chosen.exefs),
         romfs: PathBuf::from(chosen.romfs),
         dlc: report.dlc_dir.map(PathBuf::from),
@@ -1135,6 +1256,15 @@ fn restart_launcher(app: AppHandle) -> Result<(), String> {
 }
 
 fn main() {
+    // #92 phase 2: a package install keeps its program files in <install>/app. An install from before that (or a zip
+    // unpacked by hand) still has them flat: the engine moves them once, here, before anything reads a path. A failure
+    // only logs and the launcher runs in the flat layout.
+    let layout = ensure_layout(&exe_dir());
+    if layout.migrated {
+        eprintln!("[layout] the package's program files are in {} now ({})", crate::dump::fwd(&layout.payload), layout.note);
+    } else if !layout.note.is_empty() {
+        eprintln!("[layout] staying in the flat layout: {}", layout.note);
+    }
     if package_tools().is_some() {
         update::cleanup(&exe_dir());
     }
@@ -1234,6 +1364,110 @@ mod tests {
         // a second import into the same install lands in the folder that is already there
         let (again, _) = copy_saves(&account, &src).unwrap();
         assert_eq!(again, 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn tmp_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("xc2-layout-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn layout_migration_is_idempotent_when_app_is_ready() {
+        // an install that has already been migrated, with a flat copy next to it (a zip unpacked by hand over it)
+        let root = tmp_root("ready");
+        for d in ["runtime", "tools", "engine", "xc2", "third_party"] {
+            fs::create_dir_all(root.join("app").join(d)).unwrap();
+            fs::create_dir_all(root.join(d)).unwrap();
+        }
+        fs::create_dir_all(root.join("app/tools/python")).unwrap();
+        fs::write(root.join("app/tools/python/python.exe"), b"x").unwrap();
+        fs::write(root.join("runtime/xc2_rt.dll"), b"flat copy").unwrap();
+
+        let layout = ensure_layout(&root);
+        assert_eq!(layout.payload, app_dir(&root));
+        assert!(!layout.migrated, "nothing to do: the engine is not started again");
+        assert!(layout.note.is_empty(), "and nothing is logged");
+        assert_eq!(payload_root(&root), app_dir(&root));
+        // nothing was moved or deleted
+        assert!(root.join("runtime/xc2_rt.dll").is_file());
+        assert!(root.join("tools").is_dir());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn payload_root_accepts_the_linux_interpreter() {
+        let root = tmp_root("linux");
+        let app = app_dir(&root);
+        std::fs::create_dir_all(app.join("tools/python/bin")).unwrap();
+        assert_eq!(payload_root(&root), root, "an app/ with no interpreter is not a payload root yet");
+
+        // a Linux package keeps its interpreter in tools/python/bin/python3 (PACKAGE.2, setup::package_python)
+        std::fs::write(app.join("tools/python/bin/python3"), b"x").unwrap();
+        assert_eq!(payload_root(&root), app);
+        assert_eq!(payload_python(&app).unwrap(), app.join("tools/python/bin/python3"));
+
+        // the Windows one wins where a payload carries both
+        std::fs::write(app.join("tools/python/python.exe"), b"x").unwrap();
+        assert_eq!(payload_python(&app).unwrap(), app.join("tools/python/python.exe"));
+
+        // a flat install stays its own payload root, and its interpreter is still what package_tools() goes by
+        let flat = tmp_root("linux-flat");
+        std::fs::create_dir_all(flat.join("tools/python/bin")).unwrap();
+        std::fs::write(flat.join("tools/python/bin/python3"), b"x").unwrap();
+        assert_eq!(payload_root(&flat), flat, "there is no app/ to use: the payload is at the root");
+        assert_eq!(payload_python(&flat).unwrap(), flat.join("tools/python/bin/python3"));
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&flat);
+    }
+
+    #[test]
+    fn layout_migration_failure_leaves_the_flat_install_alone() {
+        // a flat install whose interpreter cannot be started (a half-copied or broken payload): the launcher must run in
+        // the flat layout instead of failing to start
+        let root = tmp_root("broken");
+        fs::create_dir_all(root.join("tools/python")).unwrap();
+        fs::write(root.join("tools/python/python.exe"), b"not an executable").unwrap();
+        fs::create_dir_all(root.join("engine")).unwrap();
+        fs::write(root.join("engine/xc2_setup.py"), b"print('hi')").unwrap();
+        fs::create_dir_all(root.join("runtime")).unwrap();
+        fs::write(root.join("runtime/xc2_rt.dll"), b"rt").unwrap();
+
+        let layout = ensure_layout(&root);
+        assert_eq!(layout.payload, root, "the flat layout stays the payload root");
+        assert!(!layout.migrated);
+        assert!(!layout.note.is_empty(), "the reason is logged, not shown");
+        // nothing was moved or deleted
+        assert!(root.join("tools/python/python.exe").is_file());
+        assert!(root.join("runtime/xc2_rt.dll").is_file());
+        assert!(!root.join("app").join("runtime").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrate_layout_reports_a_failure_instead_of_panicking() {
+        let root = tmp_root("noanswer");
+        fs::create_dir_all(root.join("engine")).unwrap();
+        fs::write(root.join("engine/xc2_setup.py"), b"pass").unwrap();
+        let exe = std::env::current_exe().unwrap();
+        // a real process that gives no usable answer: it starts, but not as the engine
+        let err = migrate_layout(&root, &exe).unwrap_err();
+        assert!(!err.is_empty());
+        // no engine script at all
+        assert!(migrate_layout(&root.join("nowhere"), &exe).is_err());
+
+        // the JSON contract of --migrate-layout
+        let ok = parse_migrate_report(r#"{"repo":"C:/g","app":"C:/g/app","moved":["runtime","tools"],"ok":true}"#).unwrap();
+        assert!(ok.ok);
+        assert_eq!(ok.moved, ["runtime", "tools"]);
+        let flat = parse_migrate_report(r#"{"repo":"C:/g","app":"C:/g","moved":[],"ok":false,"reason":"not a release package"}"#).unwrap();
+        assert!(!flat.ok);
+        assert_eq!(flat.reason, "not a release package", "the engine's reason goes into the log");
+        assert!(!parse_migrate_report(r#"{"ok":false,"moved":[]}"#).unwrap().ok);
+        assert!(parse_migrate_report("not json").is_none());
+        assert!(parse_migrate_report("").is_none());
         let _ = fs::remove_dir_all(&root);
     }
 
