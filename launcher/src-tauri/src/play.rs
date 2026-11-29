@@ -296,6 +296,12 @@ fn package_command(app: &Path, dir: &Path, exe: &Path) -> Command {
     if dlc.is_dir() {
         c.env("NXRT_AOC_DIR", dlc);
     }
+    // The runtime writes its own log file; stderr carries what cannot reach it, and a guest nn::diag::Abort prints its
+    // reason there. Discarding it turned a start-up abort into a bare "Stopped abnormally, code 4" with nothing to act
+    // on (issue #106) - the same shape the setup's prefill had (issue #122).
+    if let Ok(f) = std::fs::File::create(logs.join(format!("play-{stamp}.err.txt"))) {
+        c.stderr(f);
+    }
     c
 }
 
