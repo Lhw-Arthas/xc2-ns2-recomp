@@ -29,15 +29,30 @@ extern const int func_count;
 // layout, but the game also uses scaled register offsets - [x1, x2, lsl #3] multiplies the index by 8 and lsl #4 by
 // 16 - so the index must be small in absolute terms, not just inside the window. With every register in
 // [WIN_BASE+0x1000, WIN_BASE+0x2000), base + 16*index + immediate still lands below WIN_BASE+0x40000, inside 512 KiB.
+// The per-import sentinel page. The reference side maps it and stops on it (a guest PLT stub branches there); the host
+// side never branches to it, but a function may read a GOT slot as DATA and dereference it - and then the two sides must
+// see the same page, or one faults where the other reads zeros. That asymmetry cost a whole debugging round.
+#define SENTINEL_IMPORT 0x20000000ULL
+#define SENTINEL_IMPORT_SIZE 0x10000ULL
+
 #define WIN_BASE 0x10000000ULL
 #define WIN_SIZE 0x80000ULL           // 512 KiB
 #define BAND_OFF 0x1000ULL            // registers live here ...
 #define BAND_LEN 0x1000ULL            // ... within this span
 
 // ---- runtime-provided symbols the lifted code calls (same set oracle/difftest/host.cpp stubs) ----------------------
+// An import call ends the comparable prefix: the lifted side cannot run the service, and the reference side stops at
+// the guest PLT stub's branch to a sentinel. So host_import does not return - it raises a private code that the case
+// runner recognises, and the registers at that instant are what gets compared. RaiseException rather than longjmp:
+// longjmp out of an __try block is undefined, and this call always happens inside one.
+static const DWORD kImportStop = 0xE000C201u;
+static uint64_t g_fault;      // where the lifted side faulted, for the skip diagnosis
+static uint32_t g_import;     // the import the lifted side stopped at
+static int g_disposition;     // 0 returned, 1 faulted, 2 stopped at an import
+
 extern "C" {
 void call_indirect(Ctx *c, uint64_t a) { (void)c; (void)a; }
-void host_import(Ctx *c, uint32_t s) { (void)c; (void)s; }
+void host_import(Ctx *c, uint32_t s) { (void)c; g_import = s; RaiseException(kImportStop, 0, 0, nullptr); }
 void guest_trap(const char *what, uint64_t addr) { (void)what; (void)addr; }
 void guest_unimpl(uint64_t pc, uint32_t insn, const char *what) { (void)pc; (void)insn; (void)what; }
 void guest_svc(Ctx *c, uint32_t n) { (void)c; (void)n; }
@@ -49,7 +64,7 @@ void nx_catch_call(Ctx *c, void (*body)(Ctx *, uint64_t)) { body(c, 0); }
 
 #pragma pack(push, 1)
 struct InRec { uint64_t addr; uint64_t x[31]; uint64_t sp; uint8_t v[32][16]; uint32_t nzcv; };
-struct OutRec { uint32_t status; uint64_t x[31]; uint64_t sp; uint8_t v[32][16]; uint32_t nzcv; uint32_t mem_crc; uint64_t fault_addr; };
+struct OutRec { uint32_t status; uint64_t x[31]; uint64_t sp; uint8_t v[32][16]; uint32_t nzcv; uint32_t mem_crc; uint64_t fault_addr; uint32_t import_id; };
 #pragma pack(pop)
 
 static uint32_t crc_table[256];
@@ -67,10 +82,13 @@ static uint32_t crc32_of(const void *data, size_t n) {
     return c ^ 0xffffffffu;
 }
 
-static uint64_t g_fault;      // where the lifted side faulted, for the skip diagnosis
-
 // GetExceptionInformation is only valid in the filter expression, so it has to be read there.
 static int capture_fault(LPEXCEPTION_POINTERS ep) {
+    if (ep && ep->ExceptionRecord && ep->ExceptionRecord->ExceptionCode == kImportStop) {
+        g_disposition = 2;                       // the run stopped at an import: not a failure
+        return EXCEPTION_EXECUTE_HANDLER;
+    }
+    g_disposition = 1;
     g_fault = (ep && ep->ExceptionRecord && ep->ExceptionRecord->NumberParameters > 1)
                   ? (uint64_t)ep->ExceptionRecord->ExceptionInformation[1] : 0;
     return EXCEPTION_EXECUTE_HANDLER;
@@ -103,11 +121,14 @@ static int run_one(const InRec *in, OutRec *out) {
         if (funcs[i].addr == in->addr) { fn = funcs[i].fn; break; }
     if (!fn) return 2;
     g_fault = 0;
+    g_import = 0xFFFFFFFFu;
+    g_disposition = 0;
     __try {
         fn(&c);
     } __except (capture_fault(GetExceptionInformation())) {
-        return 1;
     }
+    if (g_disposition == 1) { out->import_id = 0xFFFFFFFFu; return 1; }
+    out->import_id = g_disposition == 2 ? g_import : 0xFFFFFFFFu;
     for (int i = 0; i < 31; i++) out->x[i] = c.x[i];
     out->sp = c.x[31];
     memcpy(out->v, c.v, sizeof out->v);
@@ -146,6 +167,11 @@ int main(int argc, char **argv) {
     g_win = (uint8_t *)VirtualAlloc((void *)(uintptr_t)WIN_BASE, (size_t)WIN_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (g_win != (uint8_t *)(uintptr_t)WIN_BASE) { fprintf(stderr, "cannot map the guest window at %llx\n", (unsigned long long)WIN_BASE); return 2; }
     g_pristine = (uint8_t *)malloc((size_t)WIN_SIZE);
+    if (VirtualAlloc((void *)(uintptr_t)SENTINEL_IMPORT, (size_t)SENTINEL_IMPORT_SIZE,
+                     MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) != (void *)(uintptr_t)SENTINEL_IMPORT) {
+        fprintf(stderr, "cannot map the sentinel page\n");
+        return 2;
+    }
     FILE *m = fopen(argv[3], "rb");
     if (!m) { fprintf(stderr, "cannot open %s\n", argv[3]); return 2; }
     if (fread(g_pristine, 1, (size_t)WIN_SIZE, m) != (size_t)WIN_SIZE) { fprintf(stderr, "short mem read\n"); return 2; }
@@ -167,6 +193,7 @@ int main(int argc, char **argv) {
         out[i].status = (uint32_t)run_one(&in[i], &out[i]);
         if (out[i].status == 1) out[i].fault_addr = g_fault;
     }
+    // run_one sets status 0 for both "returned" and "stopped at an import"; the import id tells them apart.
     FILE *g = fopen(argv[2], "wb");
     if (!g) { fprintf(stderr, "cannot write %s\n", argv[2]); return 2; }
     fwrite(out, sizeof(OutRec), (size_t)n, g);

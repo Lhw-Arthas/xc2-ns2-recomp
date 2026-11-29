@@ -56,7 +56,10 @@ BAND_LO = 0x1000                   # registers land in [WIN_BASE+0x1000, WIN_BAS
 BAND_MASK = 0xFFF                  # a scaled index (lsl #3 / #4) still lands inside the window
 
 IN_REC = struct.Struct('<Q 31Q Q 512s I')          # 780 bytes, must match func_host.cpp
-OUT_REC = struct.Struct('<I 31Q Q 512s I I Q')     # 788 bytes
+OUT_REC = struct.Struct('<I 31Q Q 512s I I Q I')   # 792 bytes
+SENTINEL_IMPORT = 0x20000000        # a page of per-import sentinels; must match nothing else in the harness
+IMPORT_SLOT = 0x10
+NO_IMPORT = 0xFFFFFFFF
 
 CALL_RE = re.compile(r'\bf_[0-9a-f]+\(c\)|call_indirect\(|host_import\(|guest_|nx_site_|nx_hook_|fps_c')
 MEM_RE = re.compile(r'\b(rd8|rd16|rd32|rd64|rdv|wr8|wr16|wr32|wr64|wrv|stx8|stx16|stx32|stx64|stx128|ldxr|ldxp128|stxp)\b')
@@ -106,6 +109,13 @@ def _plain(text):
                 or 'nx_site_' in text or 'nx_hook_' in text or 'fps_c' in text)
 
 
+def _stub(text):
+    """A PLT stub: one host_import and nothing else. This is where an import call becomes observable, and the only
+    place the two sides can be stopped at the same point."""
+    return ('host_import(' in text and not CALL_TARGET_RE.search(text)
+            and 'call_indirect(' not in text and 'guest_' not in text)
+
+
 def _fits(text, pool, allow_ctl, allow_vec):
     if not allow_vec and VEC_RE.search(text):
         return False
@@ -129,32 +139,34 @@ def closure_of(addr, funcs, cap=3):
 
     Not usable means: it reaches something not plain (an import, an indirect call, a guest hook), it is deeper than
     the cap, or it recurses. Recursion is excluded because a mistake in the closure is hardest to see there."""
-    seen, level, frontier = {addr}, 0, [addr]
-    while frontier and level < cap:
-        nxt = []
-        for a in frontier:
-            text = funcs[a][3]
-            if not _plain(text):
+    def walk(a, path, depth):
+        if depth > cap:
+            return None
+        text = funcs[a][3]
+        if _stub(text):
+            return {a}                       # an import: the run stops here, there is nothing past it
+        if not _plain(text):
+            return None
+        if depth > 0 and has_backward_jump(text):
+            # The entry was checked by _fits, but a CALLEE with a backward branch is a loop, and the host has no
+            # instruction budget - it would hang instead of failing. That hung the first recursive-closure run.
+            return None
+        out = {a}
+        for t in {int(x, 16) for x in CALL_TARGET_RE.findall(text)}:
+            if t not in funcs:
                 return None
-            for t in {int(x, 16) for x in CALL_TARGET_RE.findall(text)}:
-                if t not in funcs or not _plain(funcs[t][3]):
-                    return None
-                # The entry was checked by _fits, but a CALLEE with a backward branch is a loop too - and the host has
-                # no instruction budget, so it would hang instead of failing. This is not hypothetical: it hung the
-                # first recursive-closure run.
-                if has_backward_jump(funcs[t][3]):
-                    return None
-                if t in seen:
-                    continue
-                seen.add(t)
-                nxt.append(t)
-        frontier = nxt
-        level += 1
-    if frontier:
-        for a in frontier:
-            if {int(x, 16) for x in CALL_TARGET_RE.findall(funcs[a][3])} - seen:
-                return None                      # still deeper than the cap
-    return seen
+            if t in path:
+                # A cycle. Skipping it instead of refusing it compiles a function that calls itself, and the host then
+                # recurses until the stack dies - a stack overflow is not catchable by SEH, so the whole process (and
+                # with it the batch) went down. That is exactly what happened before this check existed.
+                return None
+            sub = walk(t, path | {a}, depth + 1)
+            if sub is None:
+                return None
+            out |= sub
+        return out
+
+    return walk(addr, set(), 0)
 
 
 def census(lift_dir, pool, allow_ctl=False, allow_vec=False, closure=False):
@@ -325,6 +337,17 @@ def main():
         if (info & 0xffffffff) == 0x403:
             struct.pack_into('<Q', rel, off, (img.base + addend) & 0xFFFFFFFFFFFFFFFF)
             nrel += 1
+    # Every import's JUMP_SLOT gets its own sentinel address. The guest PLT stub is adrp/ldr/br x16, so the branch lands
+    # on that sentinel and the run stops there - which is where the lifted side stops too, because its stub calls
+    # host_import. That is the only point at which a function that calls into a service can be compared at all.
+    nimp = 0
+    import_slots = {}
+    for off, info, addend in img.jmprel():
+        if (info & 0xffffffff) == 0x402:                     # R_AARCH64_JUMP_SLOT
+            sym = info >> 32
+            struct.pack_into('<Q', rel, off, SENTINEL_IMPORT + sym * IMPORT_SLOT)
+            import_slots[sym] = off
+            nimp += 1
     # The module's .bss sits after the image bytes and is part of the mapping the loader makes. Without it every
     # function that touches a module global faults just past the end of the file - which is exactly what the first
     # version did, and it read as a skip.
@@ -334,22 +357,36 @@ def main():
     bss_size = getattr(img, 'bss', (0, 0))[1] or 0
     img_span = len(rel) + bss_size
     img_bytes = bytes(rel) + bytes(bss_size)
-    print('  relocations applied: %d; image %d KiB + bss %d KiB = %d KiB mapped'
-          % (nrel, len(rel) // 1024, (img_span - len(rel)) // 1024, img_span // 1024))
+    print('  relocations applied: %d; %d import slots sentinel-bound; image %d KiB + bss %d KiB = %d KiB mapped'
+          % (nrel, nimp, len(rel) // 1024, (img_span - len(rel)) // 1024, img_span // 1024))
     imgfile = os.path.join(a.work, 'img.bin')
     with open(imgfile, 'wb') as f:
         f.write(img_bytes)
     img_size = (len(img_bytes) + 0xFFF) & ~0xFFF
-    r = subprocess.run([exe, inp, outp, memfile, imgfile, '%x' % BASES[a.module], '%x' % img_size],
-                       capture_output=True, text=True)
-    if r.returncode != 0:
-        raise SystemExit('func_host failed: %s %s' % (r.stdout[-2000:], r.stderr[-2000:]))
-    with open(outp, 'rb') as f:
-        raw = f.read()
+    # Chunked: one case that takes the host process down (an unhandled stack overflow, a crash inside the unwinder)
+    # would otherwise lose the whole batch and say nothing about which case did it. With chunks the loss is bounded
+    # and the failing chunk is named.
+    CHUNK = 50
+    raw = b''
+    crashed = set()
+    for base in range(0, len(recs), CHUNK):
+        part = recs[base:base + CHUNK]
+        with open(inp, 'wb') as f:
+            f.write(b''.join(part))
+        r = subprocess.run([exe, inp, outp, memfile, imgfile, '%x' % BASES[a.module], '%x' % img_size],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            print('  chunk at %d..%d: the host process died (%d cases lost)'
+                  % (base, base + len(part) - 1, len(part)))
+            crashed.update(range(base, base + len(part)))
+            raw += OUT_REC.pack(3, *([0] * 31), 0, bytes(512), 0, 0, 0, NO_IMPORT) * len(part)
+            continue
+        with open(outp, 'rb') as f:
+            raw += f.read()
 
     def unpack_out(i):
         r = OUT_REC.unpack_from(raw, i * OUT_REC.size)      # struct returns one flat tuple
-        return r[0], list(r[1:32]), r[32], r[33], r[34], r[35], r[36]
+        return r[0], list(r[1:32]), r[32], r[33], r[34], r[35], r[36], r[37]
     host = [unpack_out(i) for i in range(len(states))]
 
     # ---- reference side --------------------------------------------------------------------------------------
@@ -374,6 +411,20 @@ def main():
         uc.mem_write(BASES[a.module], img_bytes)
         uc.mem_map(WIN_BASE, WIN_SIZE)
         uc.mem_write(WIN_BASE, mem)
+        # One sentinel every IMPORT_SLOT bytes for every symbol index in the module (433 here, so a 4 KiB page was
+        # short: an import past slot 256 landed outside it and the reference faulted instead of stopping).
+        uc.mem_map(SENTINEL_IMPORT, 0x10000)
+        hit = {'import': NO_IMPORT}
+
+        def stop_on_import(u, address, size, user):
+            if SENTINEL_IMPORT <= address < SENTINEL_IMPORT + 0x10000:
+                hit['import'] = (address - SENTINEL_IMPORT) // IMPORT_SLOT
+                u.emu_stop()
+
+        # A block hook, not a code hook: the block hook fires once per basic block instead of once per instruction, and
+        # the sentinel is always the start of a block (the stub branches straight to it).
+        from unicorn import UC_HOOK_BLOCK
+        uc.hook_add(UC_HOOK_BLOCK, stop_on_import)
         for i in range(31):
             uc.reg_write(xreg(i), x[i])
         uc.reg_write(A.UC_ARM64_REG_SP, sp)
@@ -394,7 +445,7 @@ def main():
             rm = zlib.crc32(uc.mem_read(WIN_BASE, WIN_SIZE)) & 0xffffffff
         else:
             rx, rsp, rv, rn, rm = None, None, None, None, None
-        results.append((st, rx, rsp, rv, rn, rm))
+        results.append((st, rx, rsp, rv, rn, rm, hit['import'] if st == 0 else NO_IMPORT))
 
     # ---- compare ---------------------------------------------------------------------------------------------
     same = skip = diff = 0
@@ -402,8 +453,12 @@ def main():
     skips = {'in window': 0, 'in image': 0, 'elsewhere': 0, 'no address': 0}
     skip_examples = []
     for idx, (_name, addr, _a, _b, stmts, _tg) in enumerate(entries):
-        hs, hx, hsp, hv, hn, hcrc, hfault = host[idx]
-        rs, rx, rsp, rv, rn, rcrc = results[idx]
+        hs, hx, hsp, hv, hn, hcrc, hfault, himp = host[idx]
+        rs, rx, rsp, rv, rn, rcrc, rimp = results[idx]
+        if hs == 3:
+            diff += 1
+            fails.append((addr, stmts, 'the host process died on this case'))
+            continue
         if hs == 1 and rs == 1:
             skip += 1
             # Where the lifted side faulted: inside the window/image means our own environment is short, outside means
@@ -421,10 +476,25 @@ def main():
             continue
         if hs != rs:
             diff += 1
-            fails.append((addr, stmts, 'one side faulted: lifted=%d reference=%d' % (hs, rs)))
+            # Say enough to diagnose it next time: where the lifted side faulted, and where the reference ended.
+            fails.append((addr, stmts, 'one side faulted: lifted=%d%s reference=%d%s'
+                          % (hs, (' at %016x' % hfault) if hs == 1 else '',
+                             rs, (' (stopped at import %d)' % rimp) if (rs == 0 and rimp != NO_IMPORT) else '')))
             continue
         bad = []
+        # Where the run ended is part of the answer: if the lifted side reached an import and the reference returned,
+        # the two sides took different paths through the function and nothing after that is comparable.
+        if himp != rimp:
+            bad.append('ended differently: lifted=%s reference=%s'
+                       % ('returned' if himp == NO_IMPORT else 'import %d' % himp,
+                          'returned' if rimp == NO_IMPORT else 'import %d' % rimp))
+        # x16/x17 are the PLT scratch registers (AAPCS IP0/IP1): the real stub is adrp/ldr/br x16, so the reference has
+        # the GOT address in x16 and the sentinel in x17 at the stop, while the lifted stub is a single host_import call
+        # that never touches them. Comparing them at an import stop compares the two stubs, not the code under test.
+        skip_regs = {16, 17} if himp != NO_IMPORT else set()
         for i in range(31):
+            if i in skip_regs:
+                continue
             if hx[i] != rx[i]:
                 bad.append('x%d lifted=%016x reference=%016x' % (i, hx[i], rx[i]))
         if hsp != rsp:
@@ -443,8 +513,9 @@ def main():
 
     total = len(entries)
     print('')
-    print('pool=%s  functions: %d   identical: %d   different: %d   skipped (both faulted): %d'
-          % (a.pool, total, same, diff, skip))
+    n_import = sum(1 for r in results if r[6] != NO_IMPORT)
+    print('pool=%s  functions: %d   identical: %d   different: %d   skipped (both faulted): %d   stopped at an import: %d'
+          % (a.pool, total, same, diff, skip, n_import))
     if skip:
         print('  skips by where the lifted side faulted: %s'
               % ', '.join('%s %d' % (k, v) for k, v in sorted(skips.items()) if v))

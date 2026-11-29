@@ -160,6 +160,38 @@ loop hangs the host, which has no instruction budget. That one is not hypothetic
 
 The skip rate is higher than the leaf pools (24% against 9%): a function that calls out is likelier to chase a
 pointer that the real game sets up at run time.
+### Imports: the one place both sides can stop together
+
+An import call cannot be run by either side - the lifted stub is `host_import(c, id)`, the guest stub is `adrp / ldr /
+br x16` into the GOT. So it becomes a **synchronisation point**: the lifted side raises a private exception out of the
+function and records the import id, and the reference side gets every GOT slot patched to a **per-import sentinel**
+address (`img.jmprel()` gives the symbol index) and stops on it with a block hook. The registers at that instant are
+compared, plus which import it was.
+
+| sample | pool | identical | different | skipped | stopped at an import |
+|---|---|---|---|---|---|
+| `--n 200 --closure --allow-ctl --allow-vec` (seed 11) | 2,660 | **148** | 0 | 52 | 32 |
+| `--n 200 --closure --allow-ctl --allow-vec` (seed 12) | 2,660 | **158** | 0 | 42 | 40 |
+
+**x16 and x17 are not compared when the run stops at an import.** They are the PLT scratch registers (AAPCS IP0/IP1):
+the real stub leaves the GOT address in x16 and the sentinel in x17, while the lifted stub is a single call that never
+touches them. Comparing them would compare the two stubs, not the code under test.
+
+### Four more bugs, all in the harness
+
+Every difference this step produced was again its own bug. They are worth listing because each one looked like a
+lifter defect from the outside:
+
+1. **A cycle in the call graph killed the host process.** The closure walk *skipped* a target it had already seen
+   instead of refusing it, so a recursive function was compiled and called itself until the stack died - and a stack
+   overflow is not catchable by SEH, so the whole batch went with it. The walk now refuses a cycle, and the host is
+   invoked in chunks so one bad case can no longer take the batch.
+2. **The sentinel page was 4 KiB for 433 imports** (one slot every 16 bytes): an import past slot 256 pointed outside
+   it and the reference faulted instead of stopping.
+3. **The sentinel page was mapped on the reference side only.** A function that reads a GOT slot as *data* and
+   dereferences it then faulted on the lifted side and read zeros on the reference - which is how it was found: the
+   fault address was inside the sentinel range.
+4. **The lifted stub never touches x16/x17** while the guest stub always does (see above).
 
 ### Where that leaves the coverage
 
