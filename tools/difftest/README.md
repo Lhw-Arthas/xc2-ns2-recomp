@@ -80,9 +80,40 @@ So: **on the instructions this game actually contains, the lifted C++ reproduces
 disagreement.** Two of those families (FP16, RCpc) are instructions the game contains and the oracle cannot check;
 covering them needs a newer Unicorn CPU model or another reference.
 
+## Function level
+
+The instruction corpus cannot see how instructions interact inside a function: a flag carried across a branch, a
+shift whose amount came from an earlier result, a conditional select that depends on a compare three instructions
+back. `func_diff.py` closes that for the simplest slice: **leaf functions that are straight-line, touch no guest
+memory and no vector register**. For those the only inputs are x0..x30, SP and NZCV, and the only outputs are the
+same, so both sides can start from one state and be compared exactly.
+
+```
+python tools/difftest/func_diff.py --n 20            # the pilot slice
+python tools/difftest/func_diff.py --n 500 --seed 2  # the larger sample
+```
+
+It extracts the selected function bodies **verbatim from the lift output** (`c_*.cpp`), so what runs is the code that
+ships rather than a re-lift, compiles them with `func_host.cpp` (which supplies the runtime symbols the lifted code
+calls and runs each case under SEH), and drives Unicorn with the module image mapped at its guest base, the same
+registers, PC = entry and LR = a sentinel the emulator stops at.
+
+A case where **both** sides fault is reported as SKIP, not as a failure: an unmapped read is a host access violation
+on one side and a `UcError` on the other, so "both faulted" is the only fair reading.
+
+| sample | pool | identical | different | skipped |
+|---|---|---|---|---|
+| `--n 20` (seed 1) | 768 | **20** | 0 | 0 |
+| `--n 500` (seed 2) | 768 | **499** | 0 | 1 |
+
+The pool is what `func_diff.py`'s census finds in `main` under the strict rule above: 768 of the module's 48,972
+functions (1.6%). **That is the whole claim this makes**: on those 768 the lifter's C++ agrees with the reference
+bit for bit. It says nothing about the other 98.4%, and nothing about functions that call, branch or touch memory.
+
 ## What this does not do
 
-This is instruction-level. It says nothing about how instructions interact inside a whole function (flags carried
-across a branch, aliasing between a store and a later load, a jump table). That is the function-level harness the
-next round needs; `nxmod_<module>.fns` already maps guest address to lifted function, and the leaf-function census is
-in the handover notes.
+Neither half covers functions that call other functions (37,452 of 48,972), functions with control flow, guest memory
+access, vector registers, TLS, or anything that reaches an SVC or an import. FPCR/FPSR are not modelled
+(`docs/GAPS.md`), so FPSR is not compared. Extending the pool is the next step, and it needs an environment: mapped
+memory for the addresses the function touches, a stubbed import table, and "both sides faulted" handling for every
+new class.
