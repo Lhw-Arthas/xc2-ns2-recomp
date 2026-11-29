@@ -266,6 +266,12 @@ fn package_command(app: &Path, dir: &Path, exe: &Path) -> Command {
         .arg("window")
         .arg("--log")
         .arg(&log);
+    // The argument alone is not enough: log.cpp resolves the path as NXRT_LOG > [log] path > --log, and an install
+    // set up while the template still pinned [log] path = nxrt.log outranks it - every session then overwrote one
+    // nxrt.log and work/logs stayed empty (fixed for new installs in 9d1df2b, the ini is never rewritten for old
+    // ones). The environment value wins over the file, so the per-session log works on both. --log stays for a
+    // runtime that only knows the argument.
+    c.env("NXRT_LOG", &log);
     for (k, v) in read_launch_env(dir) {
         c.env(k, v);
     }
@@ -650,6 +656,30 @@ mod tests {
         let _ = package_command(&app, &root, &root.join("xc2_boot.exe"));
         assert!(!root.join("shader_cache/spirv.preload.pack").exists(), "a pack older than a replaced shader hides it");
         assert!(!root.join("shader_cache/spirv.preload.pack.new").exists(), "a killed prefill leaves a 48 MB half file");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn package_command_hands_the_log_path_over_as_an_environment_value() {
+        // NXRT_LOG outranks [log] path in log.cpp, and an install set up before 9d1df2b still has that key pinned in
+        // its nxrt.ini: without the environment value every session of an old install overwrites one nxrt.log.
+        let root = std::env::temp_dir().join(format!("xc2-play-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let app = root.join("app");
+        let cmd = package_command(&app, &root, &root.join("xc2_boot.exe"));
+        let mut env_log = None;
+        for (k, v) in cmd.get_envs() {
+            if k.to_string_lossy() == "NXRT_LOG" {
+                env_log = v.map(|v| v.to_string_lossy().into_owned());
+            }
+        }
+        let log = env_log.expect("NXRT_LOG must be set beside --log");
+        let want = root.join("work").join("logs");
+        assert!(log.starts_with(&want.to_string_lossy().to_string()), "the session log goes under work/logs: {log}");
+        assert!(log.ends_with(".log"), "one file per session: {log}");
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let i = args.iter().position(|a| a == "--log").expect("--log stays for a runtime that only knows the argument");
+        assert_eq!(args[i + 1], log, "both name the same file");
         let _ = std::fs::remove_dir_all(&root);
     }
 
