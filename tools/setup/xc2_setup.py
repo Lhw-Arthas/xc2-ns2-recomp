@@ -2378,6 +2378,9 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=40, jobs=0):
         # fresh install had nothing there and the game died on RomFS 0x7D402 five seconds in (measured 2026-11-18).
         "NXRT_FS_ROMFS": str(install / "romfs"),
         "NXRT_FS_SAVE_DIR": str(install / "save"),
+        # The prefill is a real game run, only without a window: it initialises the audio device too, and the title
+        # music then plays out of a "setup" that the player did not start (issue #105). Nothing here listens to it.
+        "NXRT_AUDIO_SINK": "null",
     }
     log = install / "setup" / "prefill.log"
     errlog = install / "setup" / "prefill.err.txt"
