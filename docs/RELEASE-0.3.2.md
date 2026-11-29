@@ -154,8 +154,8 @@ story → everything else by distance**, and the ribbon and the hint share it so
 
 ## Credits & legal notice
 
-- **Community** — every fix here started as somebody's report, log or retest, and two of them arrived as pull
-  requests from **Dokman** and **UrsineBear**. That is the whole development loop for a project like this.
+- **Community** — most of the fixes here started as somebody's report, log or retest, and two of them arrived as
+  pull requests from **Dokman** and **UrsineBear**. That is the whole development loop for a project like this.
 - **Upstream & references** — **[nxrecomp](https://github.com/drakolordx7/nxrecomp)**, `Goldoire/fefw-recomp` *(upstream removed; vendored fork kept in `third_party/fefw-recomp/`)*, **Ryujinx** (MIT), **NVIDIA Streamline**, **AMD FidelityFX**, **FFmpeg**.
 - **Licence** — **GPL-3.0-or-later**. Nothing here grants any rights to Nintendo's game code or assets.
 - **Legal** — an independent, non-commercial fan project. Not affiliated with, sponsored by, or endorsed by Nintendo or MONOLITH SOFT. *Xenoblade Chronicles*, *Xenoblade Chronicles 2*, *Nintendo Switch* and *Nintendo Switch 2* are trademarks of their respective owners.
@@ -302,7 +302,7 @@ in-place 的 feedback loop 布局现在只对只读附件启用，快照回退�
 
 ## 致谢与法律声明
 
-- **社区** —— 这里的每一个修复，起点都是某个人的报告、日志或复测；其中两条直接以 pull request 形式来自
+- **社区** —— 这里的多数修复，起点都是某个人的报告、日志或复测；其中两条直接以 pull request 形式来自
   **Dokman** 和 **UrsineBear**。这类项目的开发闭环就是这么转起来的。
 - **上游与参考** —— **[nxrecomp](https://github.com/drakolordx7/nxrecomp)**、`Goldoire/fefw-recomp` *（上游已删除，fork 保留在 `third_party/fefw-recomp/`）*、**Ryujinx**（MIT）、**NVIDIA Streamline**、**AMD FidelityFX**、**FFmpeg**。
 - **许可证** —— **GPL-3.0-or-later**。本项目不授予任何任天堂游戏代码或素材的权利。
