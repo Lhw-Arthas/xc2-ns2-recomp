@@ -587,21 +587,77 @@ struct PromptState {
 };
 
 std::atomic<uint64_t> g_main_base{0};
-std::atomic<int> g_pad_kind{-1};       // -1 none, 0 other, 1 Xbox, 2 PlayStation, 3 Switch
-std::atomic<bool> g_swap_ab{false};    // true outside battle on Xbox/PlayStation (South=Confirm, East=Cancel)
+std::atomic<int> g_pad_kind{-1};            // -1 none, 0 other, 1 Xbox, 2 PlayStation, 3 Switch
+std::atomic<bool> g_non_switch{false};      // true when effective style is Xbox or PlayStation
+std::atomic<bool> g_in_battle_stance{false};// true only when in battle AND lead player has weapon drawn (Battle Arts active)
 
-bool read_in_battle() {
+template <typename T>
+bool safe_read(uint64_t addr, T& out) {
+    if (addr < 0x10000ull || !nxrt::mem::is_mapped(addr, sizeof(T))) return false;
+    std::memcpy(&out, reinterpret_cast<const void*>(addr), sizeof(T));
+    return true;
+}
+
+// Returns true whenever the lead player has their weapon drawn (BtlObj::isBattleStance(), +0xF00 bit 0, set in
+// f_7100029d00 on weapon draw and cleared in f_710002c530 on weapon sheathe). This covers ALL combat edge cases:
+// - Distant target drawn with A before landing the first hit: isBattle()==0 yet weapon_drawn==1 -> positional mode
+//   is ALREADY active so Arts & RB+South sheathe match the bottom-right HUD immediately.
+// - Enemy attacks first while player's weapon is still sheathed, or after sheathing to flee: isBattle()==1 yet
+//   weapon_drawn==0 -> field mode stays active (A = Draw Weapon, B = Jump).
+// Falls back to GfGameBattle::isBattle() only when the lead player is not currently registered in BtlObjMgr.
+bool read_in_battle_stance(bool& out_is_battle, int& out_weapon_drawn) {
+    out_is_battle = false;
+    out_weapon_drawn = -1;
     const uint64_t mb = g_main_base.load(std::memory_order_relaxed);
     if (!mb) return false;
-    // Retail 3.0.1 GfGameBattle singleton: main+0x10708e8 -> +0x148 u8 bit 1 = isBattle() (matches xc2_nav_overlay.cpp).
+
+    // 1. Retail 3.0.1 GfGameBattle singleton: main+0x10708e8 -> +0x148 u8 bit 1 = isBattle() (fallback & diagnostics).
     constexpr uint64_t kBattleSingleton301 = 0x10708e8ull;
-    if (!nxrt::mem::is_mapped(mb + kBattleSingleton301, 8)) return false;
-    uint64_t ptr = 0;
-    std::memcpy(&ptr, reinterpret_cast<const void*>(mb + kBattleSingleton301), 8);
-    if (!ptr || !nxrt::mem::is_mapped(ptr + 0x148ull, 1)) return false;
-    uint8_t flags = 0;
-    std::memcpy(&flags, reinterpret_cast<const void*>(ptr + 0x148ull), 1);
-    return ((flags >> 1) & 1u) != 0u;
+    uint64_t btl_ptr = 0;
+    uint8_t btl_flags = 0;
+    if (safe_read(mb + kBattleSingleton301, btl_ptr) && safe_read(btl_ptr + 0x148ull, btl_flags)) {
+        out_is_battle = ((btl_flags >> 1) & 1u) != 0u;
+    }
+
+    // 2. Check the lead player's BtlObj::isBattleStance() (+0xF00 bit 0) directly, even when isBattle()==0
+    //    (e.g. player drew weapon on a distant target before aggro/first hit). Lookup mirrors f_710007b280.
+    constexpr uint64_t kFormationSingleton301 = 0x1070c48ull;  // -> +0x1A8 controlMoverHandle
+    constexpr uint64_t kBtlMainSingleton301   = 0x0e96178ull;  // -> +0x10 fallback lead player handle
+    constexpr uint64_t kBtlObjMgrSingleton301 = 0x0e99850ull;  // -> +0x67910 count, +0x678B0 idx[], +0x20 + idx*0x11D0
+
+    uint64_t lead_handle = ~0ull;
+    uint64_t form = 0;
+    if (safe_read(mb + kFormationSingleton301, form)) {
+        safe_read(form + 0x1a8ull, lead_handle);
+    }
+    if (lead_handle == ~0ull || lead_handle == 0ull) {
+        uint64_t btl_main = 0;
+        if (safe_read(mb + kBtlMainSingleton301, btl_main)) {
+            safe_read(btl_main + 0x10ull, lead_handle);
+        }
+    }
+    if (lead_handle == ~0ull || lead_handle == 0ull) return out_is_battle;
+
+    uint64_t mgr = 0;
+    uint32_t count = 0;
+    if (!safe_read(mb + kBtlObjMgrSingleton301, mgr) || !safe_read(mgr + 0x67910ull, count)) return out_is_battle;
+    if (count == 0 || count > 93u) return out_is_battle;
+    if (!nxrt::mem::is_mapped(mgr + 0x678b0ull, count)) return out_is_battle;
+
+    uint8_t indices[93];
+    std::memcpy(indices, reinterpret_cast<const void*>(mgr + 0x678b0ull), count);
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t slot = indices[i];
+        if (slot > 92u) continue;
+        const uint64_t obj = mgr + 0x20ull + static_cast<uint64_t>(slot) * 0x11d0ull;
+        uint64_t h = 0;
+        if (!safe_read(obj + 0x118ull, h) || h != lead_handle) continue;
+        uint8_t stance = 0;
+        if (!safe_read(obj + 0xf00ull, stance)) return out_is_battle;
+        out_weapon_drawn = (stance & 1u) ? 1 : 0;
+        return out_weapon_drawn != 0;
+    }
+    return out_is_battle;
 }
 
 PromptState& state() {
@@ -881,7 +937,7 @@ void note_pad_kind(int pad_kind) {
 }
 
 bool swap_confirm_active() {
-    return g_swap_ab.load(std::memory_order_relaxed);
+    return g_non_switch.load(std::memory_order_relaxed) && !g_in_battle_stance.load(std::memory_order_relaxed);
 }
 
 void tick() {
@@ -890,17 +946,22 @@ void tick() {
 
     const nxrt::play::LivePadConfig pcfg = nxrt::play::live_pad_config();
     const EffectiveStyle style = resolve_effective_style(pcfg.prompt_style, g_pad_kind.load(std::memory_order_relaxed));
-    const bool in_battle = read_in_battle();
-    const bool swap_ab = (style != kStyleSwitch) && !in_battle;
-    g_swap_ab.store(swap_ab, std::memory_order_relaxed);
+    bool raw_is_battle = false;
+    int weapon_drawn = -1;
+    const bool in_battle_stance = read_in_battle_stance(raw_is_battle, weapon_drawn);
+    const bool non_switch = (style != kStyleSwitch);
+    g_non_switch.store(non_switch, std::memory_order_relaxed);
+    g_in_battle_stance.store(in_battle_stance, std::memory_order_relaxed);
+    const bool swap_ab = non_switch && !in_battle_stance;
 
     const bool style_changed = (static_cast<int>(style) != s.last_style);
     const bool swap_changed = (static_cast<int>(swap_ab) != s.last_swap_ab);
     if (style_changed || swap_changed) {
         s.last_style = static_cast<int>(style);
         s.last_swap_ab = static_cast<int>(swap_ab);
-        NXLOG_I(kTag, "active controller prompts: %s (mode=%s, req=%d, pad_kind=%d)",
+        NXLOG_I(kTag, "active controller prompts: %s (mode=%s, battle=%d, weapon=%d, req=%d, pad_kind=%d)",
                 style_name(style), swap_ab ? "menu/field(A=confirm)" : "battle/positional",
+                raw_is_battle ? 1 : 0, weapon_drawn,
                 pcfg.prompt_style, g_pad_kind.load(std::memory_order_relaxed));
     }
 
@@ -978,7 +1039,8 @@ void shutdown() {
     s.last_style = -1;
     s.last_swap_ab = -1;
     s.scan_countdown = 0;
-    g_swap_ab.store(false, std::memory_order_relaxed);
+    g_non_switch.store(false, std::memory_order_relaxed);
+    g_in_battle_stance.store(false, std::memory_order_relaxed);
 }
 
 }  // namespace xc2::prompts

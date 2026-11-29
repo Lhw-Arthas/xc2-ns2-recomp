@@ -643,7 +643,6 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
         static int last_active_kind = -1;
         static bool prev_south = false, prev_east = false;
         static bool south_swap_latch = false, east_swap_latch = false;
-        const bool want_swap_ab = xc2::prompts::swap_confirm_active();
         bool any_south = false, any_east = false;
         int fallback_kind = -1;
         bool last_present = false;
@@ -711,6 +710,7 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
             if (raw.axes[2] * raw.axes[2] > prx * prx) prx = raw.axes[2];
             { const int v = -raw.axes[3]; if (v * v > pry * pry) pry = v; }
         }
+        const bool want_swap_ab = xc2::prompts::swap_confirm_active();
         if (any_south) {
             if (!prev_south) south_swap_latch = want_swap_ab;
             pb |= btn(south_swap_latch ? kBtnA : kBtnB);
