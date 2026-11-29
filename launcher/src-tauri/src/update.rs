@@ -507,12 +507,70 @@ fn is_payload_dir(name: &std::ffi::OsStr) -> bool {
     PAYLOAD_DIRS.iter().any(|d| d.eq_ignore_ascii_case(&name))
 }
 
+/// What `assemble_app` leaves in app/ (#92 phase 2): which payload version is installed, when it was written and where it
+/// came from. The launcher reads `version` at startup to tell a zip a player unpacked by hand from the payload in app/;
+/// `written` and `from` are not read, they are there to make a bug report readable.
+#[derive(Serialize)]
+struct PayloadMarker<'a> {
+    version: &'a str,
+    written: String,
+    from: &'a str,
+}
+
+/// Writes `<app>/.payload` from the package's own `PAYLOAD-VERSION`. Never fails the update: without the marker the next
+/// start only treats app/ as the older side, which costs one comparison at worst - and a package that carries no version
+/// at all is recorded as `unknown`, which `version_cmp` refuses to order, so it never wins a replacement either.
+fn write_payload_marker(top: &Path, app: &Path) {
+    let raw = fs::read_to_string(top.join(crate::PAYLOAD_VERSION)).map(|t| t.trim().to_string()).unwrap_or_default();
+    let version = if raw.is_empty() { "unknown".to_string() } else { raw };
+    let marker = PayloadMarker { version: &version, written: now_iso8601(), from: "update" };
+    let body = match serde_json::to_string(&marker) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("[update] cannot record the payload version ({e})");
+            return;
+        }
+    };
+    let dest = app.join(crate::APP_VERSION_MARKER);
+    if let Err(e) = fs::write(&dest, body) {
+        eprintln!("[update] cannot write {} ({e}); the next start treats this payload as unknown", dest.display());
+    }
+}
+
+/// Now, as ISO 8601 in UTC with second precision (2026-11-29T05:12:34Z). One field of one marker file does not justify a
+/// date crate, and the value is only ever read by a human.
+fn now_iso8601() -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    iso8601_utc(secs)
+}
+
+/// Seconds since the epoch to ISO 8601 UTC. The calendar half is Howard Hinnant's civil_from_days, which needs no table
+/// and no time zone: the marker is UTC by definition.
+fn iso8601_utc(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (h, mi, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
+}
+
 /// The package's payload as one folder inside the unpacked stage. The zip ships it flat - it has to, or a 0.3.1 launcher
 /// refuses to install it - so its 5 payload folders are moved into `stage/app` here; a package that already ships `app/`
 /// is used as it is. The stage is thrown away when anything fails, so a half-assembled tree never reaches the install.
 fn assemble_app(top: &Path) -> Result<PathBuf, String> {
     let app = top.join("app");
     if app.join("tools").join("python").join("python.exe").is_file() {
+        // a package that already ships app/ carries its own marker; keep it in step with the version at the root anyway, so
+        // the install never records a version the package does not have
+        write_payload_marker(top, &app);
         return Ok(app);
     }
     if fs::symlink_metadata(&app).is_ok() && !app.is_dir() {
@@ -540,6 +598,8 @@ fn assemble_app(top: &Path) -> Result<PathBuf, String> {
         }
         return Err(e);
     }
+    // last, and never fatal: the payload is assembled, the marker only tells the next start what it is looking at
+    write_payload_marker(top, &app);
     Ok(app)
 }
 
@@ -564,7 +624,7 @@ fn restore_app(root_app: &Path, old_app: &Path, had_app: bool) {
 /// a time: one that cannot be removed (a file held open, a permission) is logged and the rest still go. This is called after
 /// the update has fully succeeded, so it must not fail anything - the install already runs from app/, and the flat copy is
 /// only disk space then.
-fn drop_flat_payload(install: &Path) {
+pub(crate) fn drop_flat_payload(install: &Path) {
     let app = install.join("app");
     if crate::payload_root(install) != app || !app.join("runtime").join("xc2_rt.dll").is_file() {
         return; // app/ is not a complete payload: the flat copy may be the only one that works
@@ -1274,5 +1334,68 @@ mod tests {
         assert!(install.join("update/old/app/runtime/xc2_rt.dll").is_file());
         cleanup(&install);
         assert!(!install.join("update/old").exists());
+        // #92 phase 2, L1: the swapped-in payload says which version it is, so the next start can tell it from a zip the
+        // player unpacked by hand. A package published before the marker existed is recorded as unknown, which is fine.
+        assert!(install.join("app/.payload").is_file());
+    }
+
+    // ---- #92 phase 2, L1: the .payload marker --------------------------------------------------------------------
+
+    fn marker(app: &Path) -> serde_json::Value {
+        serde_json::from_str(&get(app.join(".payload"))).unwrap_or_else(|e| panic!("no usable .payload ({e})"))
+    }
+
+    #[test]
+    fn assemble_app_records_the_payload_version() {
+        let top = tmp("pv-t1");
+        for d in PAYLOAD_DIRS {
+            put(top.join(format!("{d}/file.txt")), d);
+        }
+        put(top.join("tools/python/python.exe"), "python");
+        put(top.join("PAYLOAD-VERSION"), "0.3.2\n");
+        let app = assemble_app(&top).unwrap();
+        let m = marker(&app);
+        assert_eq!(m["version"], "0.3.2", "one line, trimmed");
+        assert_eq!(m["from"], "update");
+        let written = m["written"].as_str().unwrap();
+        assert_eq!(written.len(), 20, "2026-11-29T05:12:34Z: {written}");
+        assert!(written.ends_with('Z') && written.as_bytes()[10] == b'T', "{written}");
+    }
+
+    #[test]
+    fn assemble_app_records_unknown_without_a_version_file() {
+        let top = tmp("pv-t2");
+        put(top.join("runtime/xc2_rt.dll"), "new dll");
+        let app = assemble_app(&top).unwrap();
+        assert_eq!(marker(&app)["version"], "unknown", "a package with no marker is not guessed at");
+    }
+
+    #[test]
+    fn assemble_app_records_the_version_of_a_package_that_ships_app() {
+        let top = tmp("pv-t3");
+        put(top.join("app/tools/python/python.exe"), "python");
+        put(top.join("PAYLOAD-VERSION"), "0.3.3");
+        let app = assemble_app(&top).unwrap();
+        assert_eq!(app, top.join("app"));
+        assert_eq!(marker(&app)["version"], "0.3.3");
+    }
+
+    #[test]
+    fn a_payload_marker_that_cannot_be_written_does_not_fail_the_assembly() {
+        let top = tmp("pv-t4");
+        put(top.join("runtime/xc2_rt.dll"), "new dll");
+        put(top.join("PAYLOAD-VERSION"), "0.3.2");
+        // a folder where the marker goes: fs::write cannot replace it, and the update must not care
+        fs::create_dir_all(top.join("app/.payload")).unwrap();
+        let app = assemble_app(&top).expect("a marker that cannot be written must not fail the assembly");
+        assert_eq!(get(app.join("runtime/xc2_rt.dll")), "new dll");
+    }
+
+    #[test]
+    fn the_marker_timestamp_is_iso8601_utc() {
+        assert_eq!(iso8601_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(iso8601_utc(1_700_000_000), "2023-11-14T22:13:20Z");
+        assert_eq!(iso8601_utc(951_782_400), "2000-02-29T00:00:00Z", "a leap day");
+        assert_eq!(iso8601_utc(1_767_225_600), "2026-01-01T00:00:00Z");
     }
 }

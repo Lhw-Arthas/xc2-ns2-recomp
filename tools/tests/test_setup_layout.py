@@ -6,7 +6,11 @@ The release zip stays flat - the 0.3.1 launcher refuses any package without runt
 and tools/python/python.exe at the top - so app/ is built by the engine on the first run instead. These tests pin the
 move down: only the five payload folders move, fonts/ licenses/ and the shader cache never do, a failed move rolls
 back to the flat layout, and a package whose payload went missing is reported as broken instead of as a checkout.
+The second half pins the version record that keeps a hand-unpacked zip from being ignored: PAYLOAD-VERSION at the
+package root, <app>/.payload inside the install, and the rule that a run which finds app/ already there never
+overwrites the version a previous zip recorded.
 """
+import datetime
 import importlib.util
 import json
 import os
@@ -25,6 +29,10 @@ SETUP = ROOT / "tools" / "setup" / "xc2_setup.py"
 # final rename and a half-finished migration never looks finished.
 PAYLOAD = ("engine", "xc2", "third_party", "tools", "runtime")
 MARKER = ".migrating"
+# #92 phase 2, the second gap: the version make-package writes at the package root, and the record the migration
+# leaves in app/. Both are part of the contract with the launcher, so the tests read them as files, not as objects.
+VERSION_FILE = "PAYLOAD-VERSION"
+PAYLOAD_MARKER = ".payload"
 SENTINELS = ("tools/python/python.exe", "tools/build/zig/zig.exe", "runtime/xc2_rt.lib")
 # Everything that belongs to the player or to the runtime's own search path: it must stay at the root (§2).
 STAY_AT_ROOT = ("fonts", "licenses", "upscalers", "voice_subtitles", "save", "mods", "game", "build", "shader_cache")
@@ -196,7 +204,10 @@ class AppLayoutTests(unittest.TestCase):
 
         self.assertEqual(payload, app)
         self.assertFalse((app / MARKER).exists())
-        self.assertEqual(tree(self.root), before, "nothing may move twice")
+        after = tree(self.root)
+        after.pop("app/" + PAYLOAD_MARKER, None)   # the version record this run adds, pinned in PayloadVersionTests
+        self.assertEqual(after, before, "nothing may move twice")
+        self.assertTrue((app / PAYLOAD_MARKER).is_file(), "the run that finished the migration records the version")
 
     def test_an_interrupted_migration_that_fails_again_keeps_the_marker(self):
         app = self._interrupt_migration(["engine", "xc2"])
@@ -652,6 +663,205 @@ class AppLayoutTests(unittest.TestCase):
         self.assertEqual(sorted(removed), ["spirv.preload.pack", "spirv.preload.pack.new"])
         self.assertTrue((spirv / "0001.spv").is_file(), "the cache itself is never touched")
         self.assertTrue((spirv / "results.tsv").is_file())
+
+# ---- the payload version marker (#92 phase 2, the silent old program) --------------------------------------------
+class PayloadVersionTests(unittest.TestCase):
+    """The zip a player unpacks by hand over an existing install: app/ is not replaced, so the old program keeps
+    running and nothing says so. PAYLOAD-VERSION at the package root plus <app>/.payload are what let a launcher
+    tell which of the two is newer - and what makes it safe to replace the older one."""
+
+    def setUp(self):
+        self.setup = load_setup()
+        self.td = tempfile.TemporaryDirectory()
+        self.base = pathlib.Path(self.td.name)
+        self.root = make_flat_package(self.base / "install")
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def put_version(self, text):
+        (self.root / VERSION_FILE).write_text(text, encoding="ascii")
+
+    def marker_of(self, app):
+        return json.loads((pathlib.Path(app) / PAYLOAD_MARKER).read_text(encoding="utf-8"))
+
+    # ---- reading the package's own version -----------------------------------------------------------------------
+    def test_read_package_version_returns_the_line_trimmed(self):
+        self.put_version("0.3.1\n")
+        self.assertEqual(self.setup.read_package_version(self.root), "0.3.1")
+
+    def test_read_package_version_trims_spaces_and_crlf(self):
+        self.put_version("  0.3.1 \r\n")
+        self.assertEqual(self.setup.read_package_version(self.root), "0.3.1")
+
+    def test_read_package_version_keeps_unknown_and_a_prerelease_tail(self):
+        """The reader does not judge: "unknown" is a real answer, and 1.2.3-beta is the launcher's to compare."""
+        self.put_version("unknown")
+        self.assertEqual(self.setup.read_package_version(self.root), "unknown")
+        self.put_version("1.2.3-beta\r\n")
+        self.assertEqual(self.setup.read_package_version(self.root), "1.2.3-beta")
+
+    def test_read_package_version_is_none_when_there_is_no_file(self):
+        self.assertIsNone(self.setup.read_package_version(self.root))
+        self.assertIsNone(self.setup.read_package_version(self.base / "nowhere"))
+
+    def test_read_package_version_is_none_for_an_empty_or_blank_file(self):
+        for text in ("", "\n", " \r\n\t"):
+            self.put_version(text)
+            self.assertIsNone(self.setup.read_package_version(self.root), repr(text))
+
+    def test_read_package_version_is_none_when_the_file_cannot_be_read(self):
+        (self.root / VERSION_FILE).mkdir()      # a folder where a file belongs: unreadable, and not fatal
+        self.assertIsNone(self.setup.read_package_version(self.root))
+
+    # ---- what the migration records -------------------------------------------------------------------------------
+    def test_migration_records_the_package_version(self):
+        self.put_version("0.3.1\n")
+
+        app = self.setup.ensure_app_layout(self.root)
+
+        self.assertEqual(app, self.root / "app")
+        data = self.marker_of(app)
+        self.assertEqual(set(data), {"version", "written", "from"}, "the contract has exactly these three keys")
+        self.assertEqual(data["version"], "0.3.1")
+        self.assertEqual(data["from"], "flat")
+        self.assertIsNotNone(datetime.datetime.fromisoformat(data["written"]), "written is an ISO 8601 stamp")
+        self.assertTrue((self.root / VERSION_FILE).is_file(), "the version file stays at the package root")
+        self.assertFalse((app / VERSION_FILE).exists(), "it is not one of the five folders that move")
+
+    def test_migration_records_unknown_without_a_version_file(self):
+        """A package built before this feature: still migrates, and says so instead of claiming a version."""
+        app = self.setup.ensure_app_layout(self.root)
+        self.assertEqual(self.marker_of(app)["version"], "unknown")
+
+    def test_migration_records_unknown_for_a_blank_version_file(self):
+        self.put_version("\n")
+        app = self.setup.ensure_app_layout(self.root)
+        self.assertEqual(self.marker_of(app)["version"], "unknown")
+
+    def test_a_second_run_never_overwrites_the_recorded_version(self):
+        """An upgraded install's root still holds the version of the zip unpacked last, which is the older one."""
+        self.put_version("0.3.1")
+        app = self.setup.ensure_app_layout(self.root)
+        first = (app / PAYLOAD_MARKER).read_bytes()
+
+        self.put_version("0.2.0")      # what the older flat zip left at the root
+        again = self.setup.ensure_app_layout(self.root)
+
+        self.assertEqual(again, app)
+        self.assertEqual((app / PAYLOAD_MARKER).read_bytes(), first,
+                         "the run that finds app/ already migrated must not stamp the root's older version over it")
+
+    def test_a_resumed_migration_records_the_version(self):
+        """A killed run leaves .migrating behind: finishing it is still a migration, so it records the version."""
+        app = self.root / "app"
+        app.mkdir()
+        for name in ("engine", "xc2"):
+            (self.root / name).rename(app / name)
+        (app / MARKER).write_text(json.dumps({"moved": ["engine", "xc2"]}), encoding="utf-8")
+        self.put_version("0.4.0")
+
+        payload = self.setup.ensure_app_layout(self.root)
+
+        self.assertEqual(payload, app)
+        self.assertEqual(self.marker_of(app)["version"], "0.4.0")
+        self.assertFalse((app / MARKER).exists())
+
+    def test_a_rolled_back_migration_records_no_version(self):
+        real = self.setup._move_payload_dir
+        self.setup._move_payload_dir = lambda src, dst: (_ for _ in ()).throw(OSError("simulated lock"))
+        try:
+            self.assertEqual(self.setup.ensure_app_layout(self.root), self.root)
+        finally:
+            self.setup._move_payload_dir = real
+
+        self.assertFalse((self.root / "app" / PAYLOAD_MARKER).exists(),
+                         "a migration that did not happen must not claim a version")
+        self.assertIsNone(self.setup.PAYLOAD_MARKER_WRITTEN)
+
+    # ---- a marker that cannot be written -------------------------------------------------------------------------
+    def test_write_payload_marker_does_not_raise_when_app_cannot_be_written(self):
+        target = self.base / "not-a-folder"
+        target.write_text("a file, not a folder", encoding="utf-8")
+
+        result = self.setup.write_payload_marker(target, "0.3.1", "flat")     # must not raise
+
+        self.assertIsNone(result)
+        self.assertFalse((target / PAYLOAD_MARKER).exists())
+
+    def test_write_payload_marker_logs_a_failure_and_leaves_no_half_file(self):
+        app = self.root / "app"
+        app.mkdir()
+        r = FakeRunner()
+        real = self.setup.os.replace
+        self.setup.os.replace = lambda *a, **kw: (_ for _ in ()).throw(PermissionError("held by a scanner"))
+        try:
+            result = self.setup.write_payload_marker(app, "0.3.1", "flat", r)
+        finally:
+            self.setup.os.replace = real
+
+        self.assertIsNone(result)
+        self.assertEqual(list(app.iterdir()), [],
+                         "the .tmp is removed, so a failed write cannot look like a written marker")
+        self.assertTrue(any("cannot record the payload version" in line for line in r.logs), r.logs)
+
+    def test_a_marker_that_cannot_be_written_does_not_undo_the_migration(self):
+        """A missing marker costs one needless replace next time - never the install."""
+        real = self.setup.write_payload_marker
+        self.setup.write_payload_marker = lambda *a, **kw: None
+        try:
+            payload = self.setup.ensure_app_layout(self.root)
+        finally:
+            self.setup.write_payload_marker = real
+
+        self.assertEqual(payload, self.root / "app")
+        self.assertIsNotNone(self.setup.package_tools(payload))
+        self.assertFalse((payload / PAYLOAD_MARKER).exists())
+        self.assertIsNone(self.setup.PAYLOAD_MARKER_WRITTEN)
+
+    # ---- --migrate-layout reports the version it wrote ------------------------------------------------------------
+    def migrate(self, repo):
+        return subprocess.run([sys.executable, str(SETUP), "--migrate-layout", "--repo", str(repo)],
+                              capture_output=True, text=True)
+
+    def test_migrate_layout_json_carries_the_version_it_wrote(self):
+        self.put_version("0.3.1\n")
+
+        proc = self.migrate(self.root)
+
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        parsed = json.loads(proc.stdout)
+        self.assertEqual(parsed["version"], "0.3.1")
+        self.assertEqual(self.marker_of(self.root / "app")["version"], "0.3.1",
+                         "the JSON and the file must agree: the launcher reads both")
+
+    def test_migrate_layout_json_carries_unknown_without_a_version_file(self):
+        proc = self.migrate(self.root)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["version"], "unknown")
+
+    def test_migrate_layout_json_is_null_on_a_second_run_and_keeps_the_marker(self):
+        self.put_version("0.3.1")
+        self.assertEqual(self.migrate(self.root).returncode, 0)
+        first = (self.root / "app" / PAYLOAD_MARKER).read_bytes()
+
+        again = self.migrate(self.root)
+
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        parsed = json.loads(again.stdout)
+        self.assertIn("version", parsed, "the field is always there, even when this run wrote nothing")
+        self.assertIsNone(parsed["version"], "a run that migrated nothing recorded nothing")
+        self.assertEqual((self.root / "app" / PAYLOAD_MARKER).read_bytes(), first)
+
+    def test_migrate_layout_json_is_null_when_it_cannot_migrate(self):
+        checkout = self.base / "checkout"
+        for name in ("tools", "xc2", "third_party"):
+            (checkout / name).mkdir(parents=True)
+
+        proc = self.migrate(checkout)
+
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIsNone(json.loads(proc.stdout)["version"])
 
 
 if __name__ == "__main__":
