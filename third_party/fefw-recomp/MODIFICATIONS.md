@@ -347,3 +347,6 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
 
 - **2026-11-30 (Streamline PCL markers without frame generation; issue #121):**
   - `runtime/src/gfx/extras/framegen.cpp`: load `slPCLSetMarker` whenever Streamline is up instead of only on the frame-generation path, emit `ePresentStart`/`ePresentEnd` from the ordinary present, guard the optional `slReflexSleep` against a null pointer, and take the frame token the way `temporal_dlss.cpp` does when frame generation is off. Without those markers Streamline refuses `slEvaluateFeature` with "presentCommon() was not observed" and DLSS silently fell back to TAAU (issue #121: RTX 3060, frame generation off, DLSS never enabled).
+
+- **2026-11-30 (one spare swapchain image; issue #128):**
+  - `runtime/src/gfx/vk_renderer.cpp`: ask for one image more than the surface's minimum (and honour a new `[gfx] swapchain_images`), so a composited borderless window cannot block the render thread inside the driver. With exactly `minImageCount` and `frames_in_flight` 1, the desktop compositor holding a buffer left `vkQueueSubmit2` waiting in `nvoglv64.dll`/`win32u.dll` until the freeze watchdog fired (1440p borderless on an RTX 4070 Ti; 1080p squeaked past it). `[gfx] swapchain_images = 2` restores the old behaviour.
