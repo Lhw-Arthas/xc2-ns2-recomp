@@ -25,24 +25,24 @@ pwsh -File tools/difftest/run-difftest.ps1 -Corpus synthetic        # the synthe
 pwsh -File tools/difftest/run-difftest.ps1 -Stage gen               # one stage only
 ```
 
-Everything it writes goes under `work/difftest/` (private, never committed): the venv, the corpus, the build tree,
-`tests.json`, `coverage.json`, `bad.json`.
+Everything it writes goes under `work/difftest/`, which `.gitignore` keeps out of the repository: the venv, the
+corpus, the build tree, `tests.json`, `coverage.json`, `bad.json`.
 
 To read one case's registers: `python difftest.py show <index> --work work/difftest`.
 
-## Machine-local prerequisites
+## What the script sets up, and why it has to
 
-Both live in `third_party/nxrecomp`, which `.gitignore` keeps out of this repository, so they are machine setup
-rather than a change to the project:
+`run-difftest.ps1` is the entry point because the oracle's own build needs three things a fresh clone does not have.
+It creates all of them, idempotently:
 
-1. `recomp/scripts/nx_env.cmd` does not exist in a bare nxrecomp checkout, and `difftest.py` runs every build step as
-   `cmd /c scripts/nx_env.cmd <cmd...>`. Without it the oracle cannot build at all. It must activate the toolchain and
-   then `exit /b %ERRORLEVEL%` (no `setlocal`, which swallows the child's exit code and makes a failed configure look
-   like a successful one).
-2. `recomp/cmake/clang-cl.cmake` hard-codes `C:/Program Files/LLVM/bin`. On a machine that keeps LLVM elsewhere, point
-   it at the real directory, or make it read `NX_LLVM_BIN`.
-3. Python needs `capstone`, `unicorn==2.1.4` (the version the oracle targets) and `lz4` (the NSO reader).
-   `run-difftest.ps1` creates the venv and installs them.
+| what | why it is not in this repository |
+|---|---|
+| a Python venv with `capstone`, `unicorn==2.1.4` (the version the oracle targets) and `lz4` (the NSO reader) | dependencies, not sources |
+| `recomp/scripts/nx_env.cmd` | `difftest.py` runs every build step as `cmd /c scripts/nx_env.cmd <cmd...>`, and a bare nxrecomp checkout has no such file - so the oracle could not build at all. It must end with `exit /b %ERRORLEVEL%`; a `setlocal` there swallows the child's exit code and makes a failed configure look like a successful one. |
+| a `recomp/cmake/clang-cl.cmake` that finds LLVM | upstream hard-codes `C:/Program Files/LLVM/bin`; the script rewrites that path to `$ENV{NX_LLVM_BIN}` and exports it |
+
+Those two files live in `third_party/nxrecomp`, a separate checkout that `.gitignore` excludes from this repository,
+so they cannot be committed here and are generated instead. Set `NX_LLVM` if LLVM is not under `E:/Tools/dev/llvm`.
 
 ## Scope: what the corpus leaves out, and why
 
