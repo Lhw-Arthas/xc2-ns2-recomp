@@ -28,8 +28,8 @@ the controller's NFC reader is driven, the amiibo data reaches the game as if it
 whole flow is covered by tests for the tag lifecycle. Controller discovery is cached for a second, so scanning
 does not stall the frame.
 
-This is the first feature in the project that came in as a finished pull request from someone who wanted it to
-exist. It shipped with its own tests.
+It came in as a finished pull request, with its own tests — the shape of contribution this project has relied on
+since the early days.
 
 ### Live button prompts, and the right A/B in battle ([#108](https://github.com/weile10000/xc2-ns2-recomp/pull/108), by **UrsineBear**)
 
@@ -189,7 +189,7 @@ story → everything else by distance**, and the ribbon and the hint share it so
 实体 Pro 手柄能读 amiibo，而游戏是通过 `nfp` 服务来要的。这条链路现在打通了：手柄的 NFC 读头被驱动起来，
 amiibo 数据按主机的形式交给游戏，整条流程有覆盖标签生命周期的测试。手柄探测带 1 秒缓存，所以扫描不会卡帧。
 
-这是本项目第一个**以完整 pull request 形式到来**的功能——作者想要它存在，就自己做了。还带了测试。
+它以完整的 pull request 形式到来，还带了测试——这正是本项目从早期就一直依赖的贡献方式。
 
 ### 实时替换按键提示，战斗中 A/B 也对得上（[#108](https://github.com/weile10000/xc2-ns2-recomp/pull/108)，**UrsineBear**）
 
