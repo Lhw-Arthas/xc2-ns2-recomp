@@ -3,25 +3,31 @@
 """Function-level differential test: run REAL lifted functions from this game's code against Unicorn.
 
 The instruction-level oracle (oracle/difftest) compares one instruction at a time. It cannot see how instructions
-interact inside a function: flags carried across a branch, a shift whose amount comes from an earlier result, a
-conditional select that depends on a compare three instructions back. This harness closes that gap for the simplest
-and largest slice we can test without a full guest environment: leaf functions that are straight-line, touch no guest
-memory and no vector register. For those the only inputs are the 31 general registers, SP and NZCV, and the only
-outputs are the same - so both sides can start from one state and be compared exactly.
+interact inside a function: flags carried across a branch, a shift whose amount came from an earlier result, a
+conditional select that depends on a compare three instructions back. This harness closes that gap for the slices we
+can test without a full guest environment.
+
+Two pools, because they need different state:
+
+  --pool pure  leaf, straight-line, NO guest memory, no vector register. The only inputs are x0..x30, SP and NZCV, so
+               the registers can be fully random.
+  --pool mem   leaf, straight-line, guest memory allowed, no vector register. A function reads and writes through its
+               registers, so the registers must be address-shaped: every one of them points into a mapped window, and
+               both sides are given the same window bytes. After the call the window's CRC is compared too, so a store
+               to the wrong address shows up even when no register changes.
 
 Lifted side: the function bodies are EXTRACTED VERBATIM from the lift output (xc2/build/<ver>/lift/<module>/c_*.cpp),
 so what runs is the code that ships, not a re-lift. They are compiled with func_host.cpp, which supplies the runtime
 symbols the lifted code calls and runs each case under SEH.
 
-Reference side: Unicorn (Cortex-A57) with the module image mapped at its guest base, the same registers, PC = entry,
-LR = a sentinel the emulator stops at.
-
-    python func_diff.py --n 20                 # the pilot slice
-    python func_diff.py --n 500 --seed 1       # the larger sample
-    python func_diff.py --n 20 --keep-going    # keep the generated tree for inspection
+Reference side: Unicorn (Cortex-A57) with the module image mapped at its guest base, the same registers and the same
+window, PC = entry, LR = a sentinel the emulator stops at.
 
 A case where BOTH sides fault is reported as SKIP, not as a failure: an unmapped read is a host access violation on one
 side and a UcError on the other, so "both faulted" is the only fair reading.
+
+    python func_diff.py --pool pure --n 500
+    python func_diff.py --pool mem  --n 500
 """
 import argparse
 import json
@@ -31,6 +37,7 @@ import re
 import struct
 import subprocess
 import sys
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, '..', '..'))
@@ -43,24 +50,24 @@ BASES = {'main': 0x7100000000, 'sdk': 0x7500000000, 'subsdk0': 0x7600000000, 'su
          'subsdk2': 0x7680000000, 'subsdk3': 0x76C0000000, 'rtld': 0x7700000000}
 SENTINEL = 0x7107FFF000            # LR: the emulator stops when PC reaches it; never executed
 BUDGET = 200000                    # instructions per case before we call it a runaway
+WIN_BASE = 0x10000000              # must match func_host.cpp
+WIN_SIZE = 0x80000                 # 512 KiB
+BAND_LO = 0x1000                   # registers land in [WIN_BASE+0x1000, WIN_BASE+0x2000): small in absolute terms, so
+BAND_MASK = 0xFFF                  # a scaled index (lsl #3 / #4) still lands inside the window
 
 IN_REC = struct.Struct('<Q 31Q Q 512s I')          # 780 bytes, must match func_host.cpp
-OUT_REC = struct.Struct('<I 31Q Q 512s I')         # 776 bytes
+OUT_REC = struct.Struct('<I 31Q Q 512s I I Q')     # 788 bytes
 
-# What makes a function testable with no guest memory at all: it calls nothing, jumps nowhere but forward, and never
-# touches guest memory or a vector register. Anything else needs an environment we do not have yet.
 CALL_RE = re.compile(r'\bf_[0-9a-f]+\(c\)|call_indirect\(|host_import\(|guest_|nx_site_|nx_hook_|fps_c')
 MEM_RE = re.compile(r'\b(rd8|rd16|rd32|rd64|rdv|wr8|wr16|wr32|wr64|wrv|stx8|stx16|stx32|stx64|stx128|ldxr|ldxp128|stxp)\b')
 VEC_RE = re.compile(r'c->v\[')
 
 
-def census(lift_dir):
-    """-> [(file, addr, start_line, end_line, statements)] for the testable pool."""
+def census(lift_dir, pool):
+    """-> [(file, addr, start_line, end_line, statements)] for the requested pool."""
     out = []
-    files = sorted(f for f in os.listdir(lift_dir) if f.endswith('.cpp'))
-    for name in files:
-        path = os.path.join(lift_dir, name)
-        with open(path, 'r', encoding='utf-8', errors='replace') as f:
+    for name in sorted(f for f in os.listdir(lift_dir) if f.endswith('.cpp')):
+        with open(os.path.join(lift_dir, name), 'r', encoding='utf-8', errors='replace') as f:
             lines = f.readlines()
         starts = [i for i, l in enumerate(lines) if l.startswith('void f_') or l.startswith('NX_OPTNONE void f_')]
         for k, i in enumerate(starts):
@@ -70,14 +77,18 @@ def census(lift_dir):
             m = re.search(r'void (f_[0-9a-f]+)\(Ctx \*__restrict c\)', body[0])
             if not m:
                 continue
-            if CALL_RE.search(text) or MEM_RE.search(text) or VEC_RE.search(text):
+            if CALL_RE.search(text) or VEC_RE.search(text):
+                continue
+            has_mem = bool(MEM_RE.search(text))
+            if pool == 'pure' and has_mem:
+                continue
+            if pool == 'mem' and not has_mem:
                 continue
             if 'goto ' in text or 'switch (' in text or 'while (' in text:
                 continue
             stmts = sum(1 for l in body if l.strip().endswith(';') and not l.strip().startswith('c->fn =') and l.strip() != 'return;')
             if stmts < 2:
                 continue
-            # the body must end with its own closing brace on a line of its own
             last = max(j for j, l in enumerate(body) if l.rstrip('\r\n') == '}')
             out.append((name, int(m.group(1)[2:], 16), i, i + last + 1, stmts))
     return out
@@ -93,7 +104,7 @@ def sample(pool, n, seed):
         cand = [p for p in pool if lo <= p[4] <= hi]
         rng.shuffle(cand)
         picked += cand[:per]
-    if len(picked) < n:                                   # top up from the whole pool
+    if len(picked) < n:
         rest = [p for p in pool if p not in picked]
         rng.shuffle(rest)
         picked += rest[:n - len(picked)]
@@ -101,7 +112,6 @@ def sample(pool, n, seed):
 
 
 def extract(lift_dir, entries):
-    """Verbatim function bodies + the {addr, fn} table."""
     parts, table = [], []
     for name, addr, a, b, _ in entries:
         with open(os.path.join(lift_dir, name), 'r', encoding='utf-8', errors='replace') as f:
@@ -129,18 +139,20 @@ def main():
     ap.add_argument('--exefs', default=os.path.join(REPO, 'xc2', 'game', 'xc2ns301'))
     ap.add_argument('--lift', default=os.path.join(REPO, 'xc2', 'build', '301', 'lift', 'main'))
     ap.add_argument('--module', default='main')
+    ap.add_argument('--pool', choices=['pure', 'mem'], default='pure')
     ap.add_argument('--n', type=int, default=20)
     ap.add_argument('--seed', type=int, default=1)
     ap.add_argument('--work', default=os.path.join(REPO, 'work', 'difftest-func'))
     ap.add_argument('--nx-env', default=os.path.join(NX, 'scripts', 'nx_env.cmd'))
-    ap.add_argument('--keep-going', action='store_true')
     ap.add_argument('--json-out', default='')
     a = ap.parse_args()
     os.makedirs(a.work, exist_ok=True)
 
-    print('censusing %s ...' % a.lift)
-    pool = census(a.lift)
-    print('  testable pool: %d functions (leaf, straight-line, no guest memory, no vector register)' % len(pool))
+    print('censusing %s (pool %s) ...' % (a.lift, a.pool))
+    pool = census(a.lift, a.pool)
+    print('  testable pool: %d functions' % len(pool))
+    if not pool:
+        raise SystemExit('empty pool')
     entries = sample(pool, a.n, a.seed)
     print('  sampled %d: %s' % (len(entries), ', '.join('f_%x' % e[1] for e in entries[:6]) + (' ...' if len(entries) > 6 else '')))
 
@@ -154,13 +166,36 @@ def main():
     print('compiling ...')
     build(gen, exe, a.nx_env)
 
-    # ---- states: the same bytes for both sides ---------------------------------------------------------------
+    # ---- the guest window: one byte image, given to both sides ------------------------------------------------
+    # The window's contents are ADDRESS-SHAPED too: every 8-byte word points back into the window. Random bytes make
+    # any load-then-use-as-pointer chase a wild address, which faults on both sides and reads as a skip - the first
+    # version of this skipped 57% of the pool for exactly that reason. Pointer chains now stay inside the window, so
+    # the function gets to run and be compared. The low 19 bits still vary, so arithmetic on the loaded values is real.
+    rng = random.Random(a.seed * 104729 + 7)
+    if a.pool == 'mem':
+        mem = b''.join(struct.pack('<Q', WIN_BASE + BAND_LO + ((rng.getrandbits(12) & BAND_MASK) & ~7))
+                       for _ in range(WIN_SIZE // 8))
+    else:
+        mem = bytes(WIN_SIZE)
+    memfile = os.path.join(a.work, 'mem.bin')
+    with open(memfile, 'wb') as f:
+        f.write(mem)
+    mem_crc = zlib.crc32(mem) & 0xffffffff
+
+    # ---- states ---------------------------------------------------------------------------------------------
     rng = random.Random(a.seed * 7919 + 17)
     states, recs = [], []
     for _name, addr, _a, _b, _s in entries:
-        x = [rng.getrandbits(64) for _ in range(31)]
-        x[30] = SENTINEL                      # LR: the return address both sides must see
-        sp = 0x7107FFE000 + (rng.getrandbits(12) & ~0xf)
+        if a.pool == 'mem':
+            # 8-byte aligned: AArch64 requires natural alignment for exclusive accesses (ldaxr/stlxr, and the host
+            # atomics the lifter emits for them), and Unicorn faults on a misaligned one where the host does not. An
+            # unaligned band turned that into a fake "the reference faulted" difference.
+            x = [WIN_BASE + BAND_LO + ((rng.getrandbits(12) & BAND_MASK) & ~7) for _ in range(30)]
+            sp = WIN_BASE + 0x60000 + (rng.getrandbits(12) & 0xff0)
+        else:
+            x = [rng.getrandbits(64) for _ in range(30)]
+            sp = WIN_BASE + 0x60000
+        x.append(SENTINEL)                      # LR: the return address both sides must see
         v = b''.join(struct.pack('<I', rng.getrandbits(32)) for _ in range(128))
         nzcv = rng.getrandbits(4)
         states.append((addr, x, sp, v, nzcv))
@@ -169,40 +204,67 @@ def main():
     outp = os.path.join(a.work, 'out.bin')
     with open(inp, 'wb') as f:
         f.write(b''.join(recs))
-    r = subprocess.run([exe, inp, outp], capture_output=True, text=True)
+    # The module image, so the host maps what the game maps (a function may read its own rodata through adrp + a
+    # literal load). RELATIVE relocations are applied to the copy, exactly as the loader does: an NSO's raw bytes are
+    # unrelocated, so a data pointer would otherwise be a wild address that BOTH sides chase into an unmapped page -
+    # which reads as a skip and hides the function. The real runtime relocates; so must the harness.
+    with open(os.path.join(a.exefs, a.module), 'rb') as f:
+        img = Image.from_nso(f.read(), BASES[a.module], name=a.module)
+    rel = bytearray(img.mem)
+    nrel = 0
+    for off, info, addend in img.relocs():
+        if (info & 0xffffffff) == 0x403:
+            struct.pack_into('<Q', rel, off, (img.base + addend) & 0xFFFFFFFFFFFFFFFF)
+            nrel += 1
+    # The module's .bss sits after the image bytes and is part of the mapping the loader makes. Without it every
+    # function that touches a module global faults just past the end of the file - which is exactly what the first
+    # version did, and it read as a skip.
+    # The .bss follows the image bytes and is part of the mapping the loader makes (10.9 MiB for main). Using the
+    # tuple's first element as an end offset is wrong - it is not one - and silently mapped nothing, so every function
+    # touching a module global faulted just past the end of the file and read as a skip.
+    bss_size = getattr(img, 'bss', (0, 0))[1] or 0
+    img_span = len(rel) + bss_size
+    img_bytes = bytes(rel) + bytes(bss_size)
+    print('  relocations applied: %d; image %d KiB + bss %d KiB = %d KiB mapped'
+          % (nrel, len(rel) // 1024, (img_span - len(rel)) // 1024, img_span // 1024))
+    imgfile = os.path.join(a.work, 'img.bin')
+    with open(imgfile, 'wb') as f:
+        f.write(img_bytes)
+    img_size = (len(img_bytes) + 0xFFF) & ~0xFFF
+    r = subprocess.run([exe, inp, outp, memfile, imgfile, '%x' % BASES[a.module], '%x' % img_size],
+                       capture_output=True, text=True)
     if r.returncode != 0:
         raise SystemExit('func_host failed: %s %s' % (r.stdout[-2000:], r.stderr[-2000:]))
     with open(outp, 'rb') as f:
         raw = f.read()
+
     def unpack_out(i):
         r = OUT_REC.unpack_from(raw, i * OUT_REC.size)      # struct returns one flat tuple
-        return r[0], list(r[1:32]), r[32], r[33], r[34]
+        return r[0], list(r[1:32]), r[32], r[33], r[34], r[35], r[36]
     host = [unpack_out(i) for i in range(len(states))]
 
     # ---- reference side --------------------------------------------------------------------------------------
     from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM, UcError
     from unicorn import arm64_const as A
 
-    with open(os.path.join(a.exefs, a.module), 'rb') as f:
-        img = Image.from_nso(f.read(), BASES[a.module], name=a.module)
-
-    def xreg(i):
-        return getattr(A, 'UC_ARM64_REG_X%d' % i) if i < 29 else getattr(A, 'UC_ARM64_REG_X29' if i == 29 else 'UC_ARM64_REG_X30')
-
     nzcv_reg = getattr(A, 'UC_ARM64_REG_NZCV', None)
     if nzcv_reg is None:
         raise SystemExit('this unicorn has no UC_ARM64_REG_NZCV')
 
+    def xreg(i):
+        return getattr(A, 'UC_ARM64_REG_X%d' % i) if i < 29 else getattr(A, 'UC_ARM64_REG_X29' if i == 29 else 'UC_ARM64_REG_X30')
+
     results = []
     for idx, (addr, x, sp, v, nzcv) in enumerate(states):
-        uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
-        try:
-            uc.ctl_set_cpu_model(getattr(A, 'UC_CPU_ARM64_A57'))
-        except Exception:
-            pass
-        size = (len(img.mem) + 0xFFF) & ~0xFFF
-        uc.mem_map(img.base, size)
-        uc.mem_write(img.base, bytes(img.mem))
+        # MAX, not the default: the game uses ARMv8.1 LSE atomics (ldadd and friends), which an A57 model refuses -
+        # that faulted the reference on a function the lifted side ran fine, and read as "one side faulted". CPACR_EL1
+        # enables FP/SIMD, which the oracle's own harness also has to set.
+        uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM, cpu=A.UC_CPU_ARM64_MAX)
+        uc.reg_write(A.UC_ARM64_REG_CPACR_EL1, 0x300000)
+        uc.mem_map(BASES[a.module], img_size)
+        uc.mem_write(BASES[a.module], img_bytes)
+        uc.mem_map(WIN_BASE, WIN_SIZE)
+        uc.mem_write(WIN_BASE, mem)
         for i in range(31):
             uc.reg_write(xreg(i), x[i])
         uc.reg_write(A.UC_ARM64_REG_SP, sp)
@@ -220,18 +282,33 @@ def main():
             rsp = uc.reg_read(A.UC_ARM64_REG_SP)
             rv = b''.join(int(uc.reg_read(getattr(A, 'UC_ARM64_REG_Q%d' % i))).to_bytes(16, 'little') for i in range(32))
             rn = (uc.reg_read(nzcv_reg) >> 28) & 0xf
+            rm = zlib.crc32(uc.mem_read(WIN_BASE, WIN_SIZE)) & 0xffffffff
         else:
-            rx, rsp, rv, rn = None, None, None, None
-        results.append((st, rx, rsp, rv, rn))
+            rx, rsp, rv, rn, rm = None, None, None, None, None
+        results.append((st, rx, rsp, rv, rn, rm))
 
     # ---- compare ---------------------------------------------------------------------------------------------
     same = skip = diff = 0
     fails = []
+    skips = {'in window': 0, 'in image': 0, 'elsewhere': 0, 'no address': 0}
+    skip_examples = []
     for idx, (_name, addr, _a, _b, stmts) in enumerate(entries):
-        hs, hx, hsp, hv, hn = host[idx]
-        rs, rx, rsp, rv, rn = results[idx]
+        hs, hx, hsp, hv, hn, hcrc, hfault = host[idx]
+        rs, rx, rsp, rv, rn, rcrc = results[idx]
         if hs == 1 and rs == 1:
             skip += 1
+            # Where the lifted side faulted: inside the window/image means our own environment is short, outside means
+            # the function chased a value that is not an address (both sides then fault, which is the honest answer).
+            if WIN_BASE <= hfault < WIN_BASE + WIN_SIZE:
+                skips['in window'] += 1
+            elif BASES[a.module] <= hfault < BASES[a.module] + img_size:
+                skips['in image'] += 1
+            elif hfault == 0:
+                skips['no address'] += 1
+            else:
+                skips['elsewhere'] += 1
+                if len(skip_examples) < 8:
+                    skip_examples.append((addr, stmts, hfault))
             continue
         if hs != rs:
             diff += 1
@@ -247,6 +324,8 @@ def main():
             bad.append('v registers differ')
         if (hn & 0xf) != (rn & 0xf):
             bad.append('nzcv lifted=%x reference=%x' % (hn & 0xf, rn & 0xf))
+        if a.pool == 'mem' and hcrc != rcrc:
+            bad.append('memory window differs: lifted=%08x reference=%08x (untouched=%08x)' % (hcrc, rcrc, mem_crc))
         if bad:
             diff += 1
             fails.append((addr, stmts, '; '.join(bad[:4])))
@@ -255,13 +334,19 @@ def main():
 
     total = len(entries)
     print('')
-    print('functions: %d   identical: %d   different: %d   skipped (both faulted): %d' % (total, same, diff, skip))
+    print('pool=%s  functions: %d   identical: %d   different: %d   skipped (both faulted): %d'
+          % (a.pool, total, same, diff, skip))
+    if skip:
+        print('  skips by where the lifted side faulted: %s'
+              % ', '.join('%s %d' % (k, v) for k, v in sorted(skips.items()) if v))
+    for addr, stmts, fault in skip_examples:
+        print('  SKIP f_%x (%d stmts): lifted side faulted at %016x' % (addr, stmts, fault))
     for addr, stmts, why in fails[:20]:
         print('  DIFF f_%x (%d stmts): %s' % (addr, stmts, why))
     if a.json_out:
         with open(a.json_out, 'w') as f:
-            json.dump({'total': total, 'identical': same, 'different': diff, 'skipped': skip,
-                       'pool': len(pool), 'seed': a.seed,
+            json.dump({'pool': a.pool, 'total': total, 'identical': same, 'different': diff, 'skipped': skip,
+                       'pool_size': len(pool), 'seed': a.seed,
                        'failures': [{'addr': hex(ad), 'stmts': s, 'why': w} for ad, s, w in fails]}, f, indent=1)
     return 1 if diff else 0
 

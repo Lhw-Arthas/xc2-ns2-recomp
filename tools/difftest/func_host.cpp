@@ -2,15 +2,18 @@
 // Host half of the FUNCTION-level differential test: runs real lifted functions from this game's own code and prints
 // their final state, so func_diff.py can compare it with Unicorn running the same guest function.
 //
-//   func_host.exe <in.bin> <out.bin>
+//   func_host.exe <in.bin> <out.bin> <mem.bin>
 //
-// Each input record is one case (packed, little endian, 780 bytes):
-//   uint64 addr | uint64 x[31] | uint64 sp | uint8 v[32][16] | uint32 nzcv
-// Each output record (776 bytes): uint32 status | uint64 x[31] | uint64 sp | uint8 v[32][16] | uint32 nzcv
-// status: 0 the function returned, 1 it faulted (the caller treats "both sides faulted" as a skip).
+// Input record (packed, little endian, 780 bytes): uint64 addr | uint64 x[31] | uint64 sp | uint8 v[32][16] | uint32 nzcv
+// Output record (780 bytes): uint32 status | uint64 x[31] | uint64 sp | uint8 v[32][16] | uint32 nzcv | uint32 mem_crc
+// status: 0 returned, 1 faulted (the caller treats "both sides faulted" as a skip), 2 no such function.
 //
-// The functions come from the lift output itself (func_diff.py extracts them verbatim from c_XXXX.cpp), so what runs here
-// is the code that ships, not a re-lift.
+// A guest memory window is mapped at WIN_BASE and reloaded from mem.bin before every case, so one case's writes cannot
+// leak into the next (which would turn one real difference into a cascade of fake ones). The window's CRC after the call
+// is what the reference side compares, so a store to the wrong address shows up even when no register changes.
+//
+// The functions come from the lift output itself (func_diff.py extracts them verbatim from c_XXXX.cpp), so what runs
+// here is the code that ships, not a re-lift.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,6 +24,15 @@ extern "C" {
 extern const FnEntry funcs[];
 extern const int func_count;
 }
+
+// The window and the register band are deliberately SMALL and CLOSE TOGETHER. A base register alone would fit any
+// layout, but the game also uses scaled register offsets - [x1, x2, lsl #3] multiplies the index by 8 and lsl #4 by
+// 16 - so the index must be small in absolute terms, not just inside the window. With every register in
+// [WIN_BASE+0x1000, WIN_BASE+0x2000), base + 16*index + immediate still lands below WIN_BASE+0x40000, inside 512 KiB.
+#define WIN_BASE 0x10000000ULL
+#define WIN_SIZE 0x80000ULL           // 512 KiB
+#define BAND_OFF 0x1000ULL            // registers live here ...
+#define BAND_LEN 0x1000ULL            // ... within this span
 
 // ---- runtime-provided symbols the lifted code calls (same set oracle/difftest/host.cpp stubs) ----------------------
 extern "C" {
@@ -37,10 +49,45 @@ void nx_catch_call(Ctx *c, void (*body)(Ctx *, uint64_t)) { body(c, 0); }
 
 #pragma pack(push, 1)
 struct InRec { uint64_t addr; uint64_t x[31]; uint64_t sp; uint8_t v[32][16]; uint32_t nzcv; };
-struct OutRec { uint32_t status; uint64_t x[31]; uint64_t sp; uint8_t v[32][16]; uint32_t nzcv; };
+struct OutRec { uint32_t status; uint64_t x[31]; uint64_t sp; uint8_t v[32][16]; uint32_t nzcv; uint32_t mem_crc; uint64_t fault_addr; };
 #pragma pack(pop)
 
+static uint32_t crc_table[256];
+static void crc_init(void) {
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t c = i;
+        for (int k = 0; k < 8; k++) c = (c & 1) ? 0xedb88320u ^ (c >> 1) : c >> 1;
+        crc_table[i] = c;
+    }
+}
+static uint32_t crc32_of(const void *data, size_t n) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint32_t c = 0xffffffffu;
+    for (size_t i = 0; i < n; i++) c = crc_table[(c ^ p[i]) & 0xff] ^ (c >> 8);
+    return c ^ 0xffffffffu;
+}
+
+static uint64_t g_fault;      // where the lifted side faulted, for the skip diagnosis
+
+// GetExceptionInformation is only valid in the filter expression, so it has to be read there.
+static int capture_fault(LPEXCEPTION_POINTERS ep) {
+    g_fault = (ep && ep->ExceptionRecord && ep->ExceptionRecord->NumberParameters > 1)
+                  ? (uint64_t)ep->ExceptionRecord->ExceptionInformation[1] : 0;
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+static uint8_t *g_win;        // the mapped guest window
+static uint8_t *g_pristine;   // its contents before each case
+static uint8_t *g_img;        // the mapped module image (image bytes + .bss)
+static uint8_t *g_img_pristine;
+static size_t g_img_size;
+
 static int run_one(const InRec *in, OutRec *out) {
+    // Both sides must start every case from the same bytes. The reference side builds a fresh machine per case, so a
+    // store into .bss from an earlier case cannot survive there; without this reset it survives on the lifted side,
+    // and the next case reads a value only one side ever wrote. That is a harness artefact, not a lifter bug.
+    memcpy(g_img, g_img_pristine, g_img_size);
+    memcpy(g_win, g_pristine, (size_t)WIN_SIZE);
     Ctx c;
     memset(&c, 0, sizeof c);
     for (int i = 0; i < 31; i++) c.x[i] = in->x[i];
@@ -55,20 +102,55 @@ static int run_one(const InRec *in, OutRec *out) {
     for (int i = 0; i < func_count; i++)
         if (funcs[i].addr == in->addr) { fn = funcs[i].fn; break; }
     if (!fn) return 2;
+    g_fault = 0;
     __try {
         fn(&c);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (capture_fault(GetExceptionInformation())) {
         return 1;
     }
     for (int i = 0; i < 31; i++) out->x[i] = c.x[i];
     out->sp = c.x[31];
     memcpy(out->v, c.v, sizeof out->v);
     out->nzcv = ((uint32_t)c.N << 3) | ((uint32_t)c.Z << 2) | ((uint32_t)c.C << 1) | (uint32_t)c.V;
+    out->mem_crc = crc32_of(g_win, (size_t)WIN_SIZE);
+    out->fault_addr = 0;
     return 0;
 }
 
 int main(int argc, char **argv) {
-    if (argc < 3) { fprintf(stderr, "usage: func_host.exe <in.bin> <out.bin>\n"); return 2; }
+    // argv: <in.bin> <out.bin> <mem.bin> <img.bin> <img_base hex> <img_size hex>
+    if (argc < 7) { fprintf(stderr, "usage: func_host.exe <in.bin> <out.bin> <mem.bin> <img.bin> <base> <size>\n"); return 2; }
+    crc_init();
+    // The module image, mapped where the game maps it: a function may read its own rodata through adrp + a literal
+    // load, and that address is not the window. Without this the lifted side faults where the reference does not.
+    {
+        const uint64_t ibase = _strtoui64(argv[5], nullptr, 16);
+        const size_t isize = (size_t)_strtoui64(argv[6], nullptr, 16);
+        void *im = VirtualAlloc((void *)(uintptr_t)ibase, isize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (im != (void *)(uintptr_t)ibase) { fprintf(stderr, "cannot map the image at %llx\n", (unsigned long long)ibase); return 2; }
+        g_img = (uint8_t *)im;
+        g_img_size = isize;
+        g_img_pristine = (uint8_t *)malloc(isize);
+        FILE *fi = fopen(argv[4], "rb");
+        if (!fi) { fprintf(stderr, "cannot open %s\n", argv[4]); return 2; }
+        fseek(fi, 0, SEEK_END);
+        const long actual = ftell(fi);                 // the mapping is rounded up, the file is not
+        fseek(fi, 0, SEEK_SET);
+        if (actual <= 0 || (size_t)actual > isize || fread(im, 1, (size_t)actual, fi) != (size_t)actual) {
+            fprintf(stderr, "short image read\n");
+            return 2;
+        }
+        fclose(fi);
+        memcpy(g_img_pristine, im, isize);
+    }
+    g_win = (uint8_t *)VirtualAlloc((void *)(uintptr_t)WIN_BASE, (size_t)WIN_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (g_win != (uint8_t *)(uintptr_t)WIN_BASE) { fprintf(stderr, "cannot map the guest window at %llx\n", (unsigned long long)WIN_BASE); return 2; }
+    g_pristine = (uint8_t *)malloc((size_t)WIN_SIZE);
+    FILE *m = fopen(argv[3], "rb");
+    if (!m) { fprintf(stderr, "cannot open %s\n", argv[3]); return 2; }
+    if (fread(g_pristine, 1, (size_t)WIN_SIZE, m) != (size_t)WIN_SIZE) { fprintf(stderr, "short mem read\n"); return 2; }
+    fclose(m);
+
     FILE *f = fopen(argv[1], "rb");
     if (!f) { fprintf(stderr, "cannot open %s\n", argv[1]); return 2; }
     fseek(f, 0, SEEK_END);
@@ -81,7 +163,10 @@ int main(int argc, char **argv) {
     fclose(f);
     OutRec *out = (OutRec *)calloc((size_t)n, sizeof(OutRec));
     if (!out) return 2;
-    for (int i = 0; i < n; i++) out[i].status = (uint32_t)run_one(&in[i], &out[i]);
+    for (int i = 0; i < n; i++) {
+        out[i].status = (uint32_t)run_one(&in[i], &out[i]);
+        if (out[i].status == 1) out[i].fault_addr = g_fault;
+    }
     FILE *g = fopen(argv[2], "wb");
     if (!g) { fprintf(stderr, "cannot write %s\n", argv[2]); return 2; }
     fwrite(out, sizeof(OutRec), (size_t)n, g);

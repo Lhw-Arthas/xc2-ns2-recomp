@@ -101,19 +101,53 @@ registers, PC = entry and LR = a sentinel the emulator stops at.
 A case where **both** sides fault is reported as SKIP, not as a failure: an unmapped read is a host access violation
 on one side and a `UcError` on the other, so "both faulted" is the only fair reading.
 
+### Pool 1: no guest memory (`--pool pure`)
+
 | sample | pool | identical | different | skipped |
 |---|---|---|---|---|
 | `--n 20` (seed 1) | 768 | **20** | 0 | 0 |
-| `--n 500` (seed 2) | 768 | **499** | 0 | 1 |
+| `--n 500` (seed 2) | 768 | **500** | 0 | 0 |
 
-The pool is what `func_diff.py`'s census finds in `main` under the strict rule above: 768 of the module's 48,972
-functions (1.6%). **That is the whole claim this makes**: on those 768 the lifter's C++ agrees with the reference
-bit for bit. It says nothing about the other 98.4%, and nothing about functions that call, branch or touch memory.
+### Pool 2: guest memory (`--pool mem`)
+
+These read and write through their registers, so the registers have to be address-shaped and both sides need the same
+memory. `func_diff.py` maps, in both: the module image at its guest base **plus its 10.4 MiB `.bss`**, with RELATIVE
+relocations applied the way the loader does; and a 512 KiB window whose contents are themselves address-shaped. Every
+register points into that window, and the window's CRC after the call is compared too, so a store to the wrong address
+shows up even when no register changes.
+
+| sample | pool | identical | different | skipped |
+|---|---|---|---|---|
+| `--n 20` (seed 3) | 3,058 | **17** | 0 | 3 |
+| `--n 500` (seed 3) | 3,058 | **460** | 0 | 40 |
+| `--n 500` (seed 4) | 3,058 | **469** | 0 | 31 |
+
+The skips are cases where **both** sides faulted, at an address that is neither in the window nor in the image - a
+value the function loaded and used as a pointer, which in the real game is set up at run time. 40/500 is the price of
+not having a guest environment; it is reported, not hidden.
+
+### Three "differences" that were the harness, not the lifter
+
+Every non-zero diff this harness produced was its own bug, and each had a different cause. They are listed because the
+next person will meet the same three:
+
+1. **Asymmetric persistence.** The host ran all cases in one process, so a `.bss` store from case 1 survived into case
+   2, while the reference side built a fresh machine per case. One side read a value only it had ever written. Fixed by
+   restoring the image and the window before every case on the host.
+2. **The wrong CPU model.** `Uc(...)` without `cpu=UC_CPU_ARM64_MAX` has no ARMv8.1 LSE atomics, so the reference
+   faulted on a `ldadd` the lifted side ran fine. The oracle's own harness passes `MAX` and sets `CPACR_EL1`; this one
+   now does too.
+3. **Misaligned addresses.** AArch64 requires natural alignment for exclusive accesses, and Unicorn faults on a
+   misaligned `ldaxr` where the host's `__atomic_*` does not. Aligning the address band to 8 bytes removed the fake
+   difference *and* lowered the skip rate (50 -> 40 at seed 3).
+
+The other big one was a real gap rather than a bug in the comparison: **the `.bss` was not mapped at all** (10.4 MiB
+of module globals), so every function that touched one faulted just past the end of the image and read as a skip.
+Mapping it took the 20-case sample from 10 identical to 17.
 
 ## What this does not do
 
-Neither half covers functions that call other functions (37,452 of 48,972), functions with control flow, guest memory
-access, vector registers, TLS, or anything that reaches an SVC or an import. FPCR/FPSR are not modelled
-(`docs/GAPS.md`), so FPSR is not compared. Extending the pool is the next step, and it needs an environment: mapped
-memory for the addresses the function touches, a stubbed import table, and "both sides faulted" handling for every
-new class.
+Neither pool covers functions that call other functions (37,452 of 48,972), functions with control flow, vector
+registers, TLS, or anything that reaches an SVC or an import. FPCR/FPSR are not modelled (`docs/GAPS.md`), so FPSR is
+not compared. The two pools together are 3,058 + 768 functions, and the samples above say nothing about the other
+~45,000 - in particular nothing about any function that calls another one, which is 76% of the module.
