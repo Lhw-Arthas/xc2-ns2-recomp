@@ -441,12 +441,11 @@ pub fn manifest_gate(p: &Paths) -> ManifestGate {
         }
     }
     let engine = engine_script_for_repo(&p.repo);
-    let gate = run_manifest_check(&p.python(), &engine, &p.repo, &p.game_dir, true).unwrap_or_else(|| ManifestGate {
-        ok: false,
-        upgrade_needed: true,
-        stale_steps: vec!["link".into()],
-        reason: "could not verify install manifest".into(),
-    });
+    let Some(gate) = run_manifest_check(&p.python(), &engine, &p.repo, &p.game_dir, true) else {
+        // Do not cache subprocess/IO failures and do not lock a working install behind "Finish upgrade" on a transient
+        // error (e.g. AV lock, sync-drive contention, or read-only build/). Next check retries cleanly.
+        return ManifestGate::default();
+    };
     // Re-snapshot key after optional legacy seeding so the written install-manifest.json stays a cache hit.
     let final_key = manifest_cache_key(&p.repo, &p.game_dir);
     *MANIFEST_GATE_CACHE.lock().unwrap() = Some((final_key, gate.clone()));
@@ -455,8 +454,12 @@ pub fn manifest_gate(p: &Paths) -> ManifestGate {
 
 /// What the engine says is done already, step by step (the page's checklist).
 pub fn steps(p: &Paths, running: Option<&str>) -> Vec<StepState> {
-    let (states, _, current) = engine_status(p);
     let gate = if running.is_none() { manifest_gate(p) } else { ManifestGate::default() };
+    steps_with_gate(p, running, &gate)
+}
+
+pub fn steps_with_gate(p: &Paths, running: Option<&str>, gate: &ManifestGate) -> Vec<StepState> {
+    let (states, _, current) = engine_status(p);
     // A package runs five steps, a checkout seven: showing the checkout's list in a package leaves "Fetch the build
     // sources" and "Build the runtime"永远 to do, which is what made a finished setup look unfinished.
     let ids: Vec<&str> = if p.package.is_some() {
@@ -1215,6 +1218,36 @@ mod tests {
         assert_eq!(st.iter().find(|s| s.id == "link").unwrap().state, "todo");
         assert_eq!(st.iter().find(|s| s.id == "done").unwrap().state, "todo");
         assert_eq!(st.iter().find(|s| s.id == "shaders").unwrap().state, "done");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manifest_gate_subprocess_failure_is_not_cached_and_does_not_block() {
+        let root = std::env::temp_dir().join(format!("xc2-gate-err-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let setup_dir = root.join("setup");
+        fs::create_dir_all(&setup_dir).unwrap();
+        fs::write(
+            setup_dir.join("status.json"),
+            r#"{"state":"done","step":"","steps":[{"name":"doctor","state":"done"},{"name":"ingest","state":"done"},{"name":"lift","state":"done"},{"name":"link","state":"done"},{"name":"shaders","state":"done"},{"name":"done","state":"done"}]}"#,
+        )
+        .unwrap();
+        fs::write(root.join("xc2_boot.exe"), b"exe").unwrap();
+        // No tools/python/python.exe -> run_manifest_check returns None (simulates transient check failure).
+        let p = Paths {
+            repo: root.clone(),
+            exefs: root.join("exefs"),
+            romfs: root.join("romfs"),
+            dlc: None,
+            game_dir: root.clone(),
+            package: Some(root.join("tools")),
+        };
+        invalidate_manifest_cache();
+        let gate = manifest_gate(&p);
+        assert!(gate.ok, "unverifiable manifest check must not falsely lock Play");
+        assert!(!gate.upgrade_needed);
+        assert!(complete(&p));
+        assert!(MANIFEST_GATE_CACHE.lock().unwrap().is_none(), "failed manifest check must not be cached");
         let _ = fs::remove_dir_all(&root);
     }
 }

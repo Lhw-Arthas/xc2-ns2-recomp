@@ -432,32 +432,54 @@ struct SetupStatus {
 }
 
 #[tauri::command]
-fn setup_status(app: AppHandle, state: State<Arc<setup::Shared>>) -> SetupStatus {
+async fn setup_status(app: AppHandle) -> SetupStatus {
+    let state = app.state::<Arc<setup::Shared>>();
     let cfg = load_config(&app);
     let mut progress = state.progress.lock().unwrap().clone();
     if progress.state.is_empty() {
         progress.state = "idle".into();
     }
-    let running = (progress.state == "running").then(|| progress.step.clone());
-    let resolved = paths(&cfg).ok();
-    let gate = match &resolved {
-        Some(p) if running.is_none() => setup::manifest_gate(p),
-        _ => setup::ManifestGate::default(),
-    };
-    let steps = resolved.as_ref().map(|p| setup::steps(p, running.as_deref())).unwrap_or_default();
-    SetupStatus {
-        complete: !steps.is_empty() && steps.iter().all(|s| s.state == "done") && gate.ok,
-        upgrade_needed: gate.upgrade_needed,
-        upgrade_reason: gate.reason,
-        steps,
-        progress,
-        tools: setup::check_tools(package_tools().is_some()),
-        package: package_tools().is_some(),
+    let log: Vec<String> = state.log.lock().unwrap().iter().cloned().collect();
+    let jobs = jobs_of(&cfg);
+    let package = package_tools().is_some();
+    let fallback_progress = progress.clone();
+    let fallback_log = log.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let running = (progress.state == "running").then(|| progress.step.clone());
+        let resolved = paths(&cfg).ok();
+        let gate = match &resolved {
+            Some(p) if running.is_none() => setup::manifest_gate(p),
+            _ => setup::ManifestGate::default(),
+        };
+        let steps = resolved.as_ref().map(|p| setup::steps_with_gate(p, running.as_deref(), &gate)).unwrap_or_default();
+        SetupStatus {
+            complete: !steps.is_empty() && steps.iter().all(|s| s.state == "done") && gate.ok,
+            upgrade_needed: gate.upgrade_needed,
+            upgrade_reason: gate.reason,
+            steps,
+            progress,
+            tools: setup::check_tools(package),
+            package,
+            cpu_problem: cpu::check(),
+            cpu_note: cpu::note(),
+            log,
+            jobs,
+        }
+    })
+    .await
+    .unwrap_or_else(|_| SetupStatus {
+        progress: fallback_progress,
+        steps: Vec::new(),
+        complete: false,
+        upgrade_needed: false,
+        upgrade_reason: String::new(),
+        tools: Vec::new(),
+        log: fallback_log,
+        jobs,
+        package,
         cpu_problem: cpu::check(),
         cpu_note: cpu::note(),
-        log: state.log.lock().unwrap().iter().cloned().collect(),
-        jobs: jobs_of(&cfg),
-    }
+    })
 }
 
 #[tauri::command]

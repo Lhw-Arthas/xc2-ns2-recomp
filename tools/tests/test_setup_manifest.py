@@ -459,6 +459,126 @@ class InstallManifestTests(unittest.TestCase):
         self.assertFalse(parsed["ok"])
         self.assertEqual(parsed["stale_steps"], ["link"])
 
+    def test_manifest_gate_stale_to_step_link_to_ok_closed_loop(self):
+        (self.repo / "tools" / "python").mkdir(parents=True, exist_ok=True)
+        (self.repo / "tools" / "python" / "python.exe").write_bytes(b"py")
+        (self.repo / "tools" / "build" / "zig").mkdir(parents=True, exist_ok=True)
+        (self.repo / "tools" / "build" / "zig" / "zig.exe").write_bytes(b"zig")
+
+        exports_v1 = [
+            "xc2_rt_main", "xc2_rt_set_modules", "call_indirect", "host_import",
+            "guest_trap", "guest_unimpl", "guest_svc", "guest_mrs", "guest_msr",
+            "nx_site_inline", "nx_site_midhook", "nx_hook_entry", "stx_diag",
+            "nx_catch_call", "nx_fn_flat", "nx_fn_flat_n", "nx_fn_flat_host",
+        ]
+        dll_path = self.repo / "runtime" / "xc2_rt.dll"
+        lib_path = self.repo / "runtime" / "xc2_rt.lib"
+        old_ff = self.repo / "runtime" / "avcodec-62.dll"
+        dll_v1 = make_minimal_pe64_dll(exports_v1, extra_padding=0)
+        dll_path.write_bytes(dll_v1)
+        lib_path.write_bytes(b"lib-v1")
+        old_ff.write_bytes(b"ff-62")
+
+        self._seed_lifted()
+        (self.install / "xc2_boot.exe").write_bytes(b"MZ" + b"\0" * 128)
+        (self.install / "xc2_rt.dll").write_bytes(dll_v1)
+        (self.install / "avcodec-62.dll").write_bytes(b"ff-62")
+        (self.install / "amd_fidelityfx_upscaler_vk.dll").write_bytes(b"player-fsr")
+        spirv = self.install / "shader_cache" / "spirv"
+        spirv.mkdir(parents=True)
+        (spirv / "results.tsv").write_text("hash\tresources\n0001\tr\n", encoding="utf-8")
+        (spirv / "0001.spv").write_bytes(b"\x03\x02\x23\x07")
+        (self.install / "build" / "prefilled").write_text("5 collected\n", encoding="utf-8")
+        sig = self.setup.runtime_signature(lib_path)
+        (self.install / "build" / "link-stamp.json").write_text(json.dumps(sig), encoding="utf-8")
+        inst_sig = self.setup.install_runtime_signature(self.install)
+        (self.install / "build" / "prefill-stamp.json").write_text(json.dumps(inst_sig), encoding="utf-8")
+
+        # Seed initial manifest (records runtime_dlls: avcodec-62.dll, xc2_rt.dll).
+        res0 = self.setup.check_package_manifest(self.repo, self.install, cpu_var="x86_64+cx16+fma", seed_legacy=True)
+        self.assertTrue(res0["ok"], res0)
+
+        # Simulate manual zip extraction of a new package: same-ABI xc2_rt.dll + avcodec-62 -> avcodec-63.
+        dll_v2 = make_minimal_pe64_dll(exports_v1, extra_padding=256)
+        dll_path.write_bytes(dll_v2)
+        old_ff.unlink()
+        (self.repo / "runtime" / "avcodec-63.dll").write_bytes(b"ff-63")
+
+        res_stale = self.setup.check_package_manifest(self.repo, self.install, cpu_var="x86_64+cx16+fma")
+        self.assertFalse(res_stale["ok"])
+        self.assertTrue(res_stale["upgrade_needed"])
+        self.assertEqual(res_stale["stale_steps"], ["link"])
+        self.assertIn("runtime DLLs out of sync", res_stale["reason"])
+        self.assertIn("obsolete runtime DLLs remain (avcodec-62.dll)", res_stale["reason"])
+
+        # Run step_link_package (Finish upgrade) and confirm closed loop returns gate to ok.
+        orig_cpu = self.setup.cpu_variant
+        self.setup.cpu_variant = lambda _zig: "x86_64+cx16+fma"
+        try:
+            r = FakeRunner()
+            ok = self.setup.step_link_package(r, self.repo, self.install, pathlib.Path("zig"), lib_path, jobs=2)
+            self.assertTrue(ok)
+            self.assertEqual(r.cmds, [], "same-ABI upgrade must clear gate without Zig relink")
+        finally:
+            self.setup.cpu_variant = orig_cpu
+
+        self.assertEqual((self.install / "xc2_rt.dll").read_bytes(), dll_v2)
+        self.assertEqual((self.install / "avcodec-63.dll").read_bytes(), b"ff-63")
+        self.assertFalse((self.install / "avcodec-62.dll").exists(), "obsolete shipped DLL must be removed")
+        self.assertEqual((self.install / "amd_fidelityfx_upscaler_vk.dll").read_bytes(), b"player-fsr")
+
+        res_after = self.setup.check_package_manifest(self.repo, self.install, cpu_var="x86_64+cx16+fma")
+        self.assertTrue(res_after["ok"], res_after)
+        self.assertFalse(res_after["upgrade_needed"])
+        self.assertEqual(res_after["stale_steps"], [])
+
+    def test_check_package_manifest_seed_legacy_tolerates_unwritable_manifest(self):
+        (self.repo / "tools" / "python").mkdir(parents=True, exist_ok=True)
+        (self.repo / "tools" / "python" / "python.exe").write_bytes(b"py")
+        (self.repo / "tools" / "build" / "zig").mkdir(parents=True, exist_ok=True)
+        (self.repo / "tools" / "build" / "zig" / "zig.exe").write_bytes(b"zig")
+
+        exports_v1 = ["xc2_rt_main", "xc2_rt_set_modules"]
+        dll_v1 = make_minimal_pe64_dll(exports_v1)
+        (self.repo / "runtime" / "xc2_rt.dll").write_bytes(dll_v1)
+        lib_path = self.repo / "runtime" / "xc2_rt.lib"
+        lib_path.write_bytes(b"lib-v1")
+
+        self._seed_lifted()
+        (self.install / "xc2_boot.exe").write_bytes(b"MZ" + b"\0" * 128)
+        (self.install / "xc2_rt.dll").write_bytes(dll_v1)
+        spirv = self.install / "shader_cache" / "spirv"
+        spirv.mkdir(parents=True)
+        (spirv / "results.tsv").write_text("hash\tresources\n0001\tr\n", encoding="utf-8")
+        (spirv / "0001.spv").write_bytes(b"\x03\x02\x23\x07")
+        (self.install / "build" / "prefilled").write_text("5 collected\n", encoding="utf-8")
+        sig = self.setup.runtime_signature(lib_path)
+        (self.install / "build" / "link-stamp.json").write_text(json.dumps(sig), encoding="utf-8")
+        inst_sig = self.setup.install_runtime_signature(self.install)
+        (self.install / "build" / "prefill-stamp.json").write_text(json.dumps(inst_sig), encoding="utf-8")
+
+        # Block build/install-manifest.tmp with a directory so writing fails with OSError on both Windows and Linux.
+        (self.install / "build" / "install-manifest.tmp").mkdir(parents=True)
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "tools" / "setup" / "xc2_setup.py"),
+                "--check-manifest",
+                "--seed-legacy",
+                "--repo", str(self.repo),
+                "--install", str(self.install),
+                "--cpu", "x86_64+cx16+fma",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
+        parsed = json.loads(proc.stdout)
+        self.assertTrue(parsed["ok"], parsed)
+        self.assertFalse(parsed["upgrade_needed"])
+        self.assertFalse(parsed["seeded"])
+
 
 if __name__ == "__main__":
     unittest.main()

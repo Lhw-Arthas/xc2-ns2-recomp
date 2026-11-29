@@ -613,8 +613,15 @@ def save_install_manifest(install, data, dry=False):
     out = dict(data)
     out["version"] = MANIFEST_VERSION
     tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(out, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, p)
+    try:
+        tmp.write_text(json.dumps(out, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, p)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def _sha256_bytes(blob):
@@ -1045,6 +1052,8 @@ def check_package_manifest(repo, install, cpu_var=None, seed_legacy=False):
                 link_stale = True
                 reasons.append("xc2_boot.exe ABI does not match runtime/xc2_rt.dll")
 
+    cur_dlls = [dll.name for dll in sorted(Path(rtlib).parent.glob("*.dll"))]
+    cur_dll_lower = {name.lower() for name in cur_dlls}
     out_of_sync_dlls = []
     for dll in sorted(Path(rtlib).parent.glob("*.dll")):
         dst = install / dll.name
@@ -1053,6 +1062,15 @@ def check_package_manifest(repo, install, cpu_var=None, seed_legacy=False):
     if out_of_sync_dlls:
         link_stale = True
         reasons.append("runtime DLLs out of sync (%s)" % ", ".join(out_of_sync_dlls))
+    prev_dlls = manifest.get("runtime_dlls")
+    if isinstance(prev_dlls, list):
+        obsolete_dlls = [
+            name for name in prev_dlls
+            if isinstance(name, str) and name.lower() not in cur_dll_lower and (install / name).is_file()
+        ]
+        if obsolete_dlls:
+            link_stale = True
+            reasons.append("obsolete runtime DLLs remain (%s)" % ", ".join(obsolete_dlls))
     if link_stale:
         stale_steps.append("link")
 
@@ -1091,6 +1109,9 @@ def check_package_manifest(repo, install, cpu_var=None, seed_legacy=False):
         if prev_link is None and want_link is not None:
             manifest["link"] = want_link
             changed = True
+        if prev_dlls is None:
+            manifest["runtime_dlls"] = cur_dlls
+            changed = True
         if prev_shaders is None and scanned:
             manifest["shaders"] = want_shaders
             changed = True
@@ -1098,8 +1119,12 @@ def check_package_manifest(repo, install, cpu_var=None, seed_legacy=False):
             manifest["prefill"] = want_prefill
             changed = True
         if changed:
-            save_install_manifest(install, manifest, dry=False)
-            seeded = True
+            try:
+                save_install_manifest(install, manifest, dry=False)
+                seeded = True
+            except OSError as exc:
+                # A read-only build/ or transient AV/sync-drive lock on .tmp must never turn a healthy install into a failure.
+                sys.stderr.write("manifest: could not seed install-manifest.json: %s\n" % exc)
 
     ok = len(stale_steps) == 0
     return {
@@ -1197,17 +1222,39 @@ def step_lift_package(r, repo, install, py, jobs):
     return r.end_step("lift", started, True)
 
 
-def copy_runtime_dlls(r, runtime_dir, install):
+def copy_runtime_dlls(r, runtime_dir, install, prev_dlls=None):
     """Every DLL the package put in runtime/ goes beside the exe: xc2_rt.dll, and the FFmpeg shared libraries the film's
     hardware decoders load. Nothing in the copy depends on the exe having just been built, so an install that keeps its
     exe still gets them - an in-place upgrade used to skip this copy and then fail to start with 0xC0000135
     (avutil-61.dll / avcodec-63.dll missing, issue #2). A runtime folder without FFmpeg is not an error: the runtime
-    then says "built without FFmpeg" and decodes films on the CPU."""
+    then says "built without FFmpeg" and decodes films on the CPU.
+
+    When `prev_dlls` (previously shipped runtime DLL names from install-manifest.json) is given, any obsolete shipped
+    DLL no longer present in `runtime_dir` is removed beside the exe; player-added DLLs are never touched."""
+    cur_paths = sorted(Path(runtime_dir).glob("*.dll"))
+    cur_lower = {dll.name.lower() for dll in cur_paths}
     n = 0
-    for dll in sorted(Path(runtime_dir).glob("*.dll")):
-        shutil.copy2(str(dll), str(Path(install) / dll.name))
+    for dll in cur_paths:
+        if not r.dry:
+            shutil.copy2(str(dll), str(Path(install) / dll.name))
         n += 1
-    r.log("  runtime DLLs: %d beside the exe" % n)
+    removed = []
+    if isinstance(prev_dlls, list):
+        for old_name in prev_dlls:
+            if not isinstance(old_name, str) or old_name.lower() in cur_lower:
+                continue
+            target = Path(install) / old_name
+            if target.is_file():
+                if not r.dry:
+                    try:
+                        target.unlink()
+                    except OSError:
+                        continue
+                removed.append(old_name)
+    if removed:
+        r.log("  runtime DLLs: %d beside the exe (removed obsolete: %s)" % (n, ", ".join(removed)))
+    else:
+        r.log("  runtime DLLs: %d beside the exe" % n)
     return n
 
 
@@ -1283,7 +1330,11 @@ def step_link_package(r, repo, install, zig, rtlib, jobs):
         if not r.dry and clear_high_entropy_va(exe):
             r.log("  patched %s: cleared HIGH_ENTROPY_VA" % exe.name)
         # The exe is kept across an upgrade; the DLLs still have to land next to it (issue #2).
-        copy_runtime_dlls(r, rtlib.parent, install)
+        copy_runtime_dlls(r, rtlib.parent, install, prev_dlls=manifest.get("runtime_dlls"))
+        cur_dlls = [dll.name for dll in sorted(Path(rtlib.parent).glob("*.dll"))]
+        if manifest.get("runtime_dlls") != cur_dlls:
+            manifest["runtime_dlls"] = cur_dlls
+            save_install_manifest(install, manifest, dry=r.dry)
         if not r.dry and sig is not None:
             stamp.parent.mkdir(parents=True, exist_ok=True)
             stamp.write_text(json.dumps(sig), encoding="utf-8")
@@ -1383,11 +1434,12 @@ def step_link_package(r, repo, install, zig, rtlib, jobs):
         return r.end_step("link", started, False, "the exe did not link")
     if not r.dry and exe.is_file() and clear_high_entropy_va(exe):
         r.log("  patched %s: cleared HIGH_ENTROPY_VA" % exe.name)
-    copy_runtime_dlls(r, rtlib.parent, install)
+    copy_runtime_dlls(r, rtlib.parent, install, prev_dlls=manifest.get("runtime_dlls"))
     finalize_m3_state(r, install)
+    manifest["runtime_dlls"] = [dll.name for dll in sorted(Path(rtlib.parent).glob("*.dll"))]
     if want_link is not None:
         manifest["link"] = want_link
-        save_install_manifest(install, manifest, dry=r.dry)
+    save_install_manifest(install, manifest, dry=r.dry)
     if not r.dry and sig is not None:
         stamp.parent.mkdir(parents=True, exist_ok=True)
         stamp.write_text(json.dumps(sig), encoding="utf-8")

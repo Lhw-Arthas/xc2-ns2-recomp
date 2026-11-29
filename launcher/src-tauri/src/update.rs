@@ -458,7 +458,10 @@ fn sync_runtime_dlls(install: &Path, game_dir: &Path, old: &Path) -> Result<(), 
             }
             let staged = game_dir.join(format!(".{name}.upd-new"));
             let _ = fs::remove_file(&staged);
-            fs::copy(src, &staged).map_err(|e| format!("cannot copy {} to {}: {e}", src.display(), staged.display()))?;
+            fs::copy(src, &staged).map_err(|e| {
+                let _ = fs::remove_file(&staged);
+                format!("cannot copy {} to {}: {e}", src.display(), staged.display())
+            })?;
             tmp_paths.push(staged.clone());
             let had = fs::symlink_metadata(&target).is_ok();
             if had {
