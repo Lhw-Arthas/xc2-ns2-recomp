@@ -2752,6 +2752,11 @@ static bool run_shader_prepare(bool interactive, bool force, const std::string& 
 }
 
 #ifdef XC2_RT_DLL
+// The exe half (xc2_stub.cpp) carries the lifted game code and this DLL carries the runtime, so a pair from two builds
+// crashes inside the guest with a break and no explanation (issue #71: a v0.2.7-10-g8105737-dirty exe beside a newer
+// xc2_rt.dll). Both are compiled with the same XC2_BUILD_STAMP, so the stub can compare them exactly and refuse.
+extern "C" __declspec(dllexport) const char* xc2_rt_build_stamp() { return XC2_BUILD_STAMP; }
+
 extern "C" __declspec(dllexport) int xc2_rt_main(int argc, char **argv) {
 #else
 int main(int argc, char **argv) {
