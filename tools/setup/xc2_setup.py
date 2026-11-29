@@ -541,6 +541,303 @@ def package_tools(repo):
     return None
 
 
+# ---- app/ layout (issue #92 phase 2) ---------------------------------------------------------------------------
+# The release zip stays flat: the 0.3.1 launcher refuses any package without runtime/xc2_rt.dll, engine/xc2_setup.py
+# and tools/python/python.exe at the top (update.rs PACKAGE.2), so a zip with app/ at the top would lock every 0.3.1
+# player out of the upgrade. app/ is therefore an *install-time* layout: the first run of this engine moves the five
+# payload folders in and leaves everything the player owns at the root.
+
+def package_payload_dirs():
+    """The five folders a release package carries; the list order is the migration order.
+
+    tools/ and runtime/ come last on purpose: they carry the three sentinels package_tools() probes, so
+    package_tools(app) can only turn true on the very last rename. A migration killed half way therefore never
+    looks finished - and <app>/.migrating (see ensure_app_layout) says so outright.
+    """
+    return ["engine", "xc2", "third_party", "tools", "runtime"]
+
+
+# The progress marker of a migration in flight, inside the folder we own (<app>), never at the install root.
+LAYOUT_MARKER = ".migrating"
+
+# The payload version (#92 phase 2, the second gap). make-package.ps1 writes PAYLOAD-VERSION at the package root;
+# the run that moves the payload into app/ records the same number in <app>/.payload. A launcher holding a newer
+# zip can therefore tell "app/ is the older program" from "app/ is what this zip carries" and replace it, instead
+# of leaving the old program in place with no way to notice. Both files are plain text on purpose: a player who
+# unpacks a zip by hand can read them, and a package built before this feature simply has neither.
+PAYLOAD_VERSION_FILE = "PAYLOAD-VERSION"
+PAYLOAD_MARKER = ".payload"
+
+# What the last ensure_app_layout() call in this process recorded in <app>/.payload, or None when it wrote nothing
+# (the install was already in app/, or the marker could not be written). --migrate-layout reports it as "version".
+PAYLOAD_MARKER_WRITTEN = None
+
+
+def _read_layout_marker(app):
+    """The marker of a migration that was interrupted, or None when there is none.
+
+    A missing file is the normal case; an unreadable or half-written one still counts as a marker ({}), because the
+    file's existence is the evidence and its contents are only a hint.
+    """
+    p = Path(app) / LAYOUT_MARKER
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {} if p.exists() else None
+    return data if isinstance(data, dict) else {}
+
+
+def _write_layout_marker(app, started=None):
+    """Record how far the migration got, before the first rename and after every one. False when it cannot be
+    written: without the marker an interrupted run would be indistinguishable from a finished one."""
+    p = Path(app) / LAYOUT_MARKER
+    tmp = Path(app) / (LAYOUT_MARKER + ".tmp")
+    payload = {"moved": _payload_dirs_in(app), "started": started or now()}
+    try:
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(tmp, p)
+    except OSError:
+        return False
+    return True
+
+
+def _clear_layout_marker(app):
+    """Drop the marker and any half-written copy of it. Best effort: a leftover only costs one more resume."""
+    for name in (LAYOUT_MARKER, LAYOUT_MARKER + ".tmp"):
+        try:
+            (Path(app) / name).unlink()
+        except OSError:
+            pass
+
+
+def read_package_version(root):
+    """The version make-package.ps1 wrote at the package root, or None when this package carries none.
+
+    One ASCII line, trimmed. A package built before this feature has no file at all and an unreadable one must not
+    fail a setup, so both come back as None: that means "older than this feature", the direction the launcher
+    treats as the older payload. "unknown" is a real answer (a build whose version could not be read) and is
+    returned as it is; whether a string compares as a version is the caller's question, not this one's.
+    """
+    try:
+        text = (Path(root) / PAYLOAD_VERSION_FILE).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    text = text.strip()
+    return text or None
+
+
+def write_payload_marker(app, version, source, r=None):
+    """Record the payload version that lives in app/, atomically, and return the version or None.
+
+    <app>/.payload is JSON {"version", "written", "from"} - written through a .tmp and os.replace() so a run killed
+    mid-write leaves either the previous record or the new one and never half of both. A failure is logged and
+    swallowed on purpose: no marker only means the next run reads app/ as the older payload, which is the safe
+    direction (it replaces app/ rather than trusting something unknown). Nothing here ever touches the payload.
+    """
+    app = Path(app)
+    tmp = app / (PAYLOAD_MARKER + ".tmp")
+    payload = {"version": str(version), "written": now(), "from": str(source)}
+    try:
+        tmp.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, app / PAYLOAD_MARKER)
+    except OSError as exc:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        if r is not None:
+            r.log("  layout: cannot record the payload version in %s (%s); the next run reads app/ as the older copy"
+                  % (app / PAYLOAD_MARKER, exc))
+        return None
+    return str(version)
+
+
+def _payload_dir(path):
+    """True for a real folder the migration may move: a junction/symlink is never one (exefs/ and romfs/ are)."""
+    try:
+        return path.is_dir() and not _is_reparse_point(path)
+    except OSError:
+        return False
+
+
+def _payload_dirs_in(root):
+    """The payload folders that really exist under root, in migration order."""
+    return [name for name in package_payload_dirs() if _payload_dir(Path(root) / name)]
+
+
+def _move_payload_dir(src, dst):
+    """Rename one payload folder into app/. Same volume only, which is the only case here (app/ is inside the
+    install); a failure is the caller's to roll back. A function of its own so the rollback path is testable."""
+    os.replace(src, dst)
+
+
+def _rollback_layout(app, repo, moved):
+    """Put the folders this run moved back where they were, newest first. Returns the names that stayed put."""
+    stuck = []
+    for name in reversed(list(moved)):
+        src = app / name
+        dst = repo / name
+        if dst.exists():
+            continue
+        try:
+            _move_payload_dir(src, dst)
+        except OSError:
+            stuck.append(name)
+    return stuck
+
+
+# Set by main() once the layout is known: the interpreter this run spawns the package's own scripts with. It cannot
+# be sys.executable - a package run was started from <root>/tools/python/python.exe and ensure_app_layout has just
+# moved that folder to <root>/app/tools/python, so the string sys.executable carries names a path that is gone.
+PYTHON_EXE = None
+
+
+def resolve_python(payload):
+    """The interpreter to spawn the package's own scripts with: the one that exists now, not the one we started from.
+
+    Order: <payload>/tools/python/python.exe (what a package ships and where the migration just put it), then
+    XC2_PYTHON if it still resolves (the launcher and new-test-install.ps1 export it), then sys.executable.
+    """
+    cand = Path(payload) / "tools" / "python" / "python.exe"
+    if cand.is_file():
+        return cand
+    env = os.environ.get("XC2_PYTHON", "")
+    if env and Path(env).is_file():
+        return Path(env)
+    return Path(sys.executable)
+
+
+def payload_root_of(repo):
+    """The folder that holds the package payload: <repo>/app when it exists, else repo itself.
+
+    Read-only - unlike ensure_app_layout it never moves anything, so --check-manifest can use it and still be a
+    pure query. Accepts both <root> and <root>/app, which is what the launcher hands it after the split.
+
+    The test is "is <repo>/app a folder", not "does it hold a complete payload": an install whose app/ lost files
+    (a player's AV removed them, a migration was rolled back half way, app/tools/python was deleted by hand) must
+    fail loudly as broken-package instead of resolving back to the root, where package_tools() finds nothing, the
+    folder is not called app and the answer used to be the harmless-looking mode=checkout, ok=true. A checkout
+    never carries app/ (the repo root's shape is pinned by tools/ci/check_invariants.py), so this cannot misread one.
+    """
+    repo = Path(repo)
+    if package_tools(repo) is not None:
+        return repo
+    nested = repo / "app"
+    if nested.is_dir():
+        return nested
+    return repo
+
+
+def ensure_app_layout(repo, r=None):
+    """Return the payload root: <repo>/app after the migration, repo when it is already there or a checkout.
+
+    1. <app>/.migrating exists -> a previous run was killed between two renames: finish that move instead of
+       trusting what is in app/ (see below), then verify and drop the marker.
+    2. <repo>/app already holds the payload, or repo *is* that folder -> return it, no action, no log noise.
+    3. package_tools(repo) is None -> a checkout or a broken package: return repo untouched and let the caller
+       decide what that means (main() refuses an app-shaped folder, --migrate-layout exits 2).
+    4. Flat package -> create app/, write the marker, os.replace() the five folders in one at a time (skipping a
+       folder that is already there), re-writing the marker after every rename.
+    5. Verify package_tools(app); on success drop the marker, on any failure move this run's folders back, KEEP the
+       marker (so the next run finishes the job) and return repo.
+    6. On that success branch only, record the version the package was built with in <app>/.payload. A run that
+       finds app/ already there returns at 2 and never rewrites it: an upgraded install's root can still hold an
+       older PAYLOAD-VERSION, and stamping that over the newer record is exactly the silent-old-program failure
+       the marker exists to end.
+
+    Only the five folders of package_payload_dirs() ever move: fonts/, upscalers/, voice_subtitles/, licenses/,
+    shader_cache/ and every player file stay at the root (the runtime finds fonts/ and upscalers/ beside the exe),
+    and a junction is skipped rather than renamed. Idempotent: a second run finds nothing to do and says nothing.
+    """
+    global PAYLOAD_MARKER_WRITTEN
+    PAYLOAD_MARKER_WRITTEN = None    # "written by this call" is what --migrate-layout reports
+    repo = Path(repo)
+    app = repo / "app"
+
+    def say(msg):
+        if r is not None:
+            r.log(msg)
+
+    def roll_back(why):
+        """Undo this run's renames and keep the marker: the install stays usable flat and the next run resumes."""
+        say("  layout: %s; rolling back" % why)
+        stuck = _rollback_layout(app, repo, moved)
+        if stuck:
+            say("  layout: could not put %s back; the install needs to be unpacked again" % ", ".join(stuck))
+        return repo
+
+    moved = []
+    marker = _read_layout_marker(app)
+
+    # 1. A run was interrupted between two renames. package_tools(app) only turns true on the last rename (tools/
+    # and runtime/ are last in package_payload_dirs()), but the marker is direct evidence, so finish the move.
+    # Only this function writes that marker, and only after package_tools(repo) said this is a package root.
+    if marker is not None:
+        say("  layout: finishing an interrupted migration (%s)" % (app / LAYOUT_MARKER))
+    else:
+        # 2. Already the app layout (or the caller handed us <root>/app itself).
+        if package_tools(app) is not None:
+            return app
+        if repo.name.lower() == "app" and package_tools(repo) is not None:
+            return repo
+        # 3. Not a package root: a checkout, or a package whose payload was never complete. Nothing to move - and
+        # without a marker a half-migrated tree is not guessed at, because moving a checkout's own tools/ into app/
+        # would be far worse than asking the player to unpack the package again.
+        if package_tools(repo) is None:
+            return repo
+
+    # A dry run must not move five folders: say what it would do and leave the install exactly as it is.
+    if r is not None and getattr(r, "dry", False):
+        pending = [n for n in package_payload_dirs() if _payload_dir(repo / n) and not (app / n).exists()]
+        say("  layout: dry run: would move %s into app/" % (", ".join(pending) or "nothing"))
+        return repo
+
+    # 4. Move the five folders in, one at a time, recording the progress as we go.
+    created_app = not app.is_dir()
+    try:
+        app.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        say("  layout: cannot create %s (%s); the package stays in the flat layout" % (app, exc))
+        return repo
+    started = (marker or {}).get("started")
+    if not _write_layout_marker(app, started):
+        # Without the marker an interrupted run would look finished, so do not start one we cannot record.
+        say("  layout: cannot record the migration in %s; the package stays in the flat layout"
+            % (app / LAYOUT_MARKER))
+        if created_app:
+            try:
+                app.rmdir()
+            except OSError:
+                pass
+        return repo
+    for name in package_payload_dirs():
+        src = repo / name
+        dst = app / name
+        if not _payload_dir(src):
+            continue
+        if dst.exists():
+            # A previous run already moved this one (or a newer zip ships app/ itself): never overwrite it.
+            continue
+        try:
+            _move_payload_dir(src, dst)
+        except OSError as exc:
+            return roll_back("could not move %s into app/ (%s)" % (name, exc))
+        moved.append(name)
+        _write_layout_marker(app, started)
+
+    # 5. The payload has to be usable where it landed, otherwise the install is worse than before the move.
+    if package_tools(app) is None:
+        return roll_back("the payload in %s is incomplete" % app)
+    _clear_layout_marker(app)
+    # 6. Record which version now lives in app/, so the launcher can tell this payload from the one in the next zip.
+    # Only here: every path above returned without touching a marker that is already there.
+    PAYLOAD_MARKER_WRITTEN = write_payload_marker(app, read_package_version(repo) or "unknown", "flat", r)
+    if moved:
+        say("  layout: moved %s into app/ (player data, fonts/, licenses/ and shader_cache/ stay at the root)"
+            % ", ".join(moved))
+    return app
+
+
 def cpu_variant(zig):
     """The -mcpu this processor runs: '+fma' needs FMA3 (Haswell / Piledriver or newer), so an older one gets the
     compatible set instead of an illegal instruction. Same two variants as tools/build/build-release.ps1."""
@@ -613,8 +910,15 @@ def save_install_manifest(install, data, dry=False):
     out = dict(data)
     out["version"] = MANIFEST_VERSION
     tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(out, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, p)
+    try:
+        tmp.write_text(json.dumps(out, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, p)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def _sha256_bytes(blob):
@@ -935,20 +1239,226 @@ def prefill_inputs_hash(shader_hash):
 
 
 def drop_preload_pack(r, spirv):
-    """Explicitly remove stale spirv.preload.pack after shader refresh (the pack wins over loose .spv files)."""
+    """Explicitly remove stale spirv.preload.pack after shader refresh (the pack wins over loose .spv files).
+
+    The runtime writes <cache>.preload.pack.new in the background and renames it over the pack at the next start,
+    so a half-written .new shadows a refreshed cache exactly like the pack does (0.3.1 installs carry a 48.8 MB
+    one). Both names go, beside the cache directory and inside it.
+    """
     spirv = Path(spirv)
     removed = []
-    for cand in (spirv.parent / "spirv.preload.pack", spirv / "spirv.preload.pack"):
+    for cand in (spirv.parent / "spirv.preload.pack", spirv / "spirv.preload.pack",
+                 spirv.parent / "spirv.preload.pack.new", spirv / "spirv.preload.pack.new"):
         if cand.is_file():
             if not r.dry:
                 try:
                     cand.unlink()
                 except OSError:
                     continue
-            removed.append(cand.name)
+            if cand.name not in removed:
+                removed.append(cand.name)
     if removed:
         r.log("  shaders: dropped stale %s so the runtime rebuilds it from refreshed .spv files" % ", ".join(removed))
     return removed
+
+
+def _files_equal(a, b):
+    """Stream-compare two files (length first, then 256 KiB chunks). Returns False on I/O errors."""
+    try:
+        sa = os.stat(a)
+        sb = os.stat(b)
+        if sa.st_size != sb.st_size:
+            return False
+        with open(a, "rb") as fa, open(b, "rb") as fb:
+            while True:
+                ba = fa.read(262144)
+                bb = fb.read(262144)
+                if ba != bb:
+                    return False
+                if not ba:
+                    return True
+    except OSError:
+        return False
+
+
+def check_package_manifest(repo, install, cpu_var=None, seed_legacy=False, package=False):
+    """Compare an install folder against the current package's manifest inputs.
+
+    Single source of truth used by the launcher's setup.rs gate (and update.rs) to decide whether
+    an existing install is aligned with the current package or needs to run incremental Set up
+    ("Finish upgrade"). Never modifies game data or shader caches; when `seed_legacy=True` and a
+    legacy install without `install-manifest.json` is already aligned, records the manifest baseline
+    in `<install>/build/install-manifest.json` so subsequent upgrades detect drift accurately.
+
+    `repo` may be either the install root or <root>/app (issue #92 phase 2); the payload is looked up
+    read-only, so this stays a query. `package=True` says the caller knows this is a release install,
+    which turns an incomplete payload into `broken-package` instead of the checkout fallback.
+    """
+    repo = Path(repo)
+    install = Path(install)
+    payload = payload_root_of(repo)
+    tools = package_tools(payload)
+    if not tools:
+        # A release install with a missing payload must never be reported as a healthy checkout: the launcher
+        # would skip Set up and start a game that cannot run. The name says it too - after the split the launcher
+        # passes <root>/app, and a folder called app with no payload is a damaged install, not a checkout.
+        if package or payload.name.lower() == "app":
+            return {
+                "mode": "broken-package",
+                "ok": False,
+                "upgrade_needed": True,
+                "stale_steps": ["done"],
+                "reasons": ["the package payload is incomplete"],
+                "reason": "the package payload is incomplete",
+                "seeded": False,
+            }
+        return {
+            "mode": "checkout",
+            "ok": True,
+            "upgrade_needed": False,
+            "stale_steps": [],
+            "reasons": [],
+            "reason": "",
+            "seeded": False,
+        }
+    repo = payload
+    _, zig, rtlib = tools
+    exe = install / "xc2_boot.exe"
+    if not exe.is_file():
+        return {
+            "mode": "package",
+            "ok": False,
+            "upgrade_needed": False,
+            "stale_steps": ["link"],
+            "reasons": ["xc2_boot.exe is not built yet"],
+            "reason": "xc2_boot.exe is not built yet",
+            "seeded": False,
+        }
+
+    patched = install / "build" / "exefs-patched"
+    exefs_dir = patched if (patched / "m3_state.json").is_file() and (patched / "main").is_file() else install / "exefs"
+    manifest = load_install_manifest(install)
+    stale_steps = []
+    reasons = []
+
+    # 1. Lift inputs (lifter + per-module sites + exefs)
+    want_lift = lift_inputs_hash(repo, exefs_dir)
+    prev_lift = manifest.get("lift")
+    lift_dir = install / "build" / "lift"
+    all_lifted = all((lift_dir / m / ("module_%s.cpp" % m)).is_file() for m in MODULES)
+    if isinstance(prev_lift, dict) and prev_lift != want_lift:
+        stale_steps.append("lift")
+        if prev_lift.get("tool") != want_lift.get("tool"):
+            reasons.append("lifter tool changed")
+        else:
+            prev_mods = prev_lift.get("modules") if isinstance(prev_lift.get("modules"), dict) else {}
+            changed = [m for m in MODULES if prev_mods.get(m) != want_lift["modules"].get(m)]
+            if changed:
+                reasons.append("hook tables or exefs changed (%s)" % ", ".join(changed))
+            else:
+                reasons.append("lift inputs changed")
+
+    # 2. Link inputs (xc2_rt.dll exported ABI + xc2_stub.cpp + lift + cpu) and runtime DLLs beside xc2_boot.exe
+    cpu_v = cpu_var or cpu_variant(zig)
+    want_link = link_inputs_hash(repo, install, rtlib, want_lift, cpu_v)
+    prev_link = manifest.get("link")
+    stamp = install / "build" / "link-stamp.json"
+    sig = runtime_signature(rtlib)
+    link_stale = False
+    if want_link is not None:
+        if prev_link is not None:
+            if prev_link != want_link:
+                link_stale = True
+                reasons.append("boot exe inputs or runtime ABI changed")
+        else:
+            if not (link_stamp_matches(stamp, sig) or exe_abi_compatible(exe, repo, install, rtlib)):
+                link_stale = True
+                reasons.append("xc2_boot.exe ABI does not match runtime/xc2_rt.dll")
+
+    cur_dlls = [dll.name for dll in sorted(Path(rtlib).parent.glob("*.dll"))]
+    cur_dll_lower = {name.lower() for name in cur_dlls}
+    out_of_sync_dlls = []
+    for dll in sorted(Path(rtlib).parent.glob("*.dll")):
+        dst = install / dll.name
+        if not dst.is_file() or not _files_equal(dll, dst):
+            out_of_sync_dlls.append(dll.name)
+    if out_of_sync_dlls:
+        link_stale = True
+        reasons.append("runtime DLLs out of sync (%s)" % ", ".join(out_of_sync_dlls))
+    prev_dlls = manifest.get("runtime_dlls")
+    if isinstance(prev_dlls, list):
+        obsolete_dlls = [
+            name for name in prev_dlls
+            if isinstance(name, str) and name.lower() not in cur_dll_lower and (install / name).is_file()
+        ]
+        if obsolete_dlls:
+            link_stale = True
+            reasons.append("obsolete runtime DLLs remain (%s)" % ", ".join(obsolete_dlls))
+    if link_stale:
+        stale_steps.append("link")
+
+    # 3. Shader cache & prefill inputs
+    spirv = install / "shader_cache" / "spirv"
+    scanned = (spirv / "results.tsv").is_file() and any(spirv.glob("*.spv"))
+    prefilled = install / "build" / "prefilled"
+    prefill_stamp = install / "build" / "prefill-stamp.json"
+    inst_sig = install_runtime_signature(install, repo)
+    want_shaders = shader_inputs_hash(repo, install)
+    want_prefill = prefill_inputs_hash(want_shaders)
+    prev_shaders = manifest.get("shaders")
+    prev_prefill = manifest.get("prefill")
+    shaders_stale = False
+    if not scanned or not prefilled.is_file():
+        shaders_stale = True
+        reasons.append("shader cache or prefill is incomplete")
+    elif prev_shaders is not None and prev_shaders != want_shaders:
+        shaders_stale = True
+        reasons.append("shader translator or archive changed")
+    elif prev_prefill is not None and prev_prefill != want_prefill:
+        shaders_stale = True
+        reasons.append("shader prefill inputs changed")
+    elif prev_prefill is None and prefill_stamp.is_file() and inst_sig is not None and not link_stamp_matches(prefill_stamp, inst_sig):
+        shaders_stale = True
+        reasons.append("shader prefill stamp out of date")
+    if shaders_stale:
+        stale_steps.append("shaders")
+
+    seeded = False
+    if not stale_steps and seed_legacy:
+        changed = False
+        if prev_lift is None and all_lifted:
+            manifest["lift"] = want_lift
+            changed = True
+        if prev_link is None and want_link is not None:
+            manifest["link"] = want_link
+            changed = True
+        if prev_dlls is None:
+            manifest["runtime_dlls"] = cur_dlls
+            changed = True
+        if prev_shaders is None and scanned:
+            manifest["shaders"] = want_shaders
+            changed = True
+        if prev_prefill is None and prefilled.is_file():
+            manifest["prefill"] = want_prefill
+            changed = True
+        if changed:
+            try:
+                save_install_manifest(install, manifest, dry=False)
+                seeded = True
+            except OSError as exc:
+                # A read-only build/ or transient AV/sync-drive lock on .tmp must never turn a healthy install into a failure.
+                sys.stderr.write("manifest: could not seed install-manifest.json: %s\n" % exc)
+
+    ok = len(stale_steps) == 0
+    return {
+        "mode": "package",
+        "ok": ok,
+        "upgrade_needed": not ok,
+        "stale_steps": stale_steps,
+        "reasons": reasons,
+        "reason": "; ".join(reasons),
+        "seeded": seeded,
+    }
 
 
 def step_lift_package(r, repo, install, py, jobs):
@@ -1035,17 +1545,39 @@ def step_lift_package(r, repo, install, py, jobs):
     return r.end_step("lift", started, True)
 
 
-def copy_runtime_dlls(r, runtime_dir, install):
+def copy_runtime_dlls(r, runtime_dir, install, prev_dlls=None):
     """Every DLL the package put in runtime/ goes beside the exe: xc2_rt.dll, and the FFmpeg shared libraries the film's
     hardware decoders load. Nothing in the copy depends on the exe having just been built, so an install that keeps its
     exe still gets them - an in-place upgrade used to skip this copy and then fail to start with 0xC0000135
     (avutil-61.dll / avcodec-63.dll missing, issue #2). A runtime folder without FFmpeg is not an error: the runtime
-    then says "built without FFmpeg" and decodes films on the CPU."""
+    then says "built without FFmpeg" and decodes films on the CPU.
+
+    When `prev_dlls` (previously shipped runtime DLL names from install-manifest.json) is given, any obsolete shipped
+    DLL no longer present in `runtime_dir` is removed beside the exe; player-added DLLs are never touched."""
+    cur_paths = sorted(Path(runtime_dir).glob("*.dll"))
+    cur_lower = {dll.name.lower() for dll in cur_paths}
     n = 0
-    for dll in sorted(Path(runtime_dir).glob("*.dll")):
-        shutil.copy2(str(dll), str(Path(install) / dll.name))
+    for dll in cur_paths:
+        if not r.dry:
+            shutil.copy2(str(dll), str(Path(install) / dll.name))
         n += 1
-    r.log("  runtime DLLs: %d beside the exe" % n)
+    removed = []
+    if isinstance(prev_dlls, list):
+        for old_name in prev_dlls:
+            if not isinstance(old_name, str) or old_name.lower() in cur_lower:
+                continue
+            target = Path(install) / old_name
+            if target.is_file():
+                if not r.dry:
+                    try:
+                        target.unlink()
+                    except OSError:
+                        continue
+                removed.append(old_name)
+    if removed:
+        r.log("  runtime DLLs: %d beside the exe (removed obsolete: %s)" % (n, ", ".join(removed)))
+    else:
+        r.log("  runtime DLLs: %d beside the exe" % n)
     return n
 
 
@@ -1085,9 +1617,17 @@ def link_stamp_matches(stamp, sig):
         return False
 
 
-def install_runtime_signature(install):
-    """The runtime an install runs: the package's own copy while it is there, else the one beside the exe."""
-    for candidate in (Path(install) / "runtime" / "xc2_rt.dll", Path(install) / "xc2_rt.dll"):
+def install_runtime_signature(install, payload=None):
+    """The runtime an install runs: the DLL beside the exe first, then the package's own copy.
+
+    The game loads <root>/xc2_rt.dll - it sits next to xc2_boot.exe, which is what the loader searches - so that
+    is the file the prefill stamp has to describe. The package copy in <payload>/runtime/ is only a fallback: after
+    the app/ split (issue #92) a leftover <root>/runtime/ from before the migration would otherwise shadow the
+    real one and make every install look like it needs a full re-translation.
+    """
+    install = Path(install)
+    payload = install if payload is None else Path(payload)
+    for candidate in (install / "xc2_rt.dll", payload / "runtime" / "xc2_rt.dll"):
         if candidate.is_file():
             return runtime_signature(candidate)
     return None
@@ -1121,7 +1661,11 @@ def step_link_package(r, repo, install, zig, rtlib, jobs):
         if not r.dry and clear_high_entropy_va(exe):
             r.log("  patched %s: cleared HIGH_ENTROPY_VA" % exe.name)
         # The exe is kept across an upgrade; the DLLs still have to land next to it (issue #2).
-        copy_runtime_dlls(r, rtlib.parent, install)
+        copy_runtime_dlls(r, rtlib.parent, install, prev_dlls=manifest.get("runtime_dlls"))
+        cur_dlls = [dll.name for dll in sorted(Path(rtlib.parent).glob("*.dll"))]
+        if manifest.get("runtime_dlls") != cur_dlls:
+            manifest["runtime_dlls"] = cur_dlls
+            save_install_manifest(install, manifest, dry=r.dry)
         if not r.dry and sig is not None:
             stamp.parent.mkdir(parents=True, exist_ok=True)
             stamp.write_text(json.dumps(sig), encoding="utf-8")
@@ -1221,11 +1765,12 @@ def step_link_package(r, repo, install, zig, rtlib, jobs):
         return r.end_step("link", started, False, "the exe did not link")
     if not r.dry and exe.is_file() and clear_high_entropy_va(exe):
         r.log("  patched %s: cleared HIGH_ENTROPY_VA" % exe.name)
-    copy_runtime_dlls(r, rtlib.parent, install)
+    copy_runtime_dlls(r, rtlib.parent, install, prev_dlls=manifest.get("runtime_dlls"))
     finalize_m3_state(r, install)
+    manifest["runtime_dlls"] = [dll.name for dll in sorted(Path(rtlib.parent).glob("*.dll"))]
     if want_link is not None:
         manifest["link"] = want_link
-        save_install_manifest(install, manifest, dry=r.dry)
+    save_install_manifest(install, manifest, dry=r.dry)
     if not r.dry and sig is not None:
         stamp.parent.mkdir(parents=True, exist_ok=True)
         stamp.write_text(json.dumps(sig), encoding="utf-8")
@@ -1443,7 +1988,10 @@ def step_ingest(r, repo, install, nup, dump, exefs_in, romfs_in):
     if have_modules(exefs) and romfs.is_dir():
         link_dlc(install, r, dump_hint=dump or exefs_in)
         return r.end_step("ingest", started, True, "the game files are already installed")
-    py = os.environ.get("XC2_PYTHON") or sys.executable
+    # Not os.environ["XC2_PYTHON"] and not sys.executable: both can name <root>/tools/python/python.exe, which the
+    # app/ migration has already moved (issue #92 phase 2). The spawn failure used to surface as "is zstandard
+    # installed?", a message that sends the player after the wrong problem.
+    py = PYTHON_EXE or resolve_python(repo)
     extract = repo / "tools" / "analysis" / "nup_extract.py"
     if nup:
         if r.run([py, extract, "--nup", nup, "--pkg", "0", "--part", "exefs", "--out", exefs]) != 0:
@@ -1550,7 +2098,7 @@ def step_shaders_package(r, repo, install, py, jobs):
     # cache, 5 missing, black title) and every later setup skipped the step entirely.
     scanned = (spirv / "results.tsv").is_file() and any(spirv.glob("*.spv"))
     prefilled = install / "build" / "prefilled"
-    sig = install_runtime_signature(install)
+    sig = install_runtime_signature(install, repo)
     prefill_stamp = install / "build" / "prefill-stamp.json"
 
     manifest = load_install_manifest(install)
@@ -2064,7 +2612,53 @@ def step_done(r, repo, install):
     return r.end_step("done", started, True, "ready to play")
 
 
+def _restart_argv(argv, repo):
+    """The same command line with --repo pointing at repo (handles both `--repo X` and `--repo=X`)."""
+    out = []
+    replaced = False
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--repo" and i + 1 < len(argv):
+            out += ["--repo", str(repo)]
+            i += 2
+            replaced = True
+            continue
+        if arg.startswith("--repo="):
+            out.append("--repo=" + str(repo))
+            i += 1
+            replaced = True
+            continue
+        out.append(arg)
+        i += 1
+    if not replaced:
+        out += ["--repo", str(repo)]
+    return out
+
+
+def restart_from_payload(repo, argv):
+    """Run the engine again from the migrated payload root; return the child's exit code (2 if it cannot start).
+
+    A run that just migrated must not continue in this process. It was started from <root>/tools/python/python.exe,
+    that folder moved into app/, and the interpreter's sys.path still holds absolute entries inside it
+    (python313.zip), so the first lazily imported stdlib module after the move dies with FileNotFoundError - measured
+    in step_link_package's `from concurrent.futures import ...` on the 0.3.1 package, 33 s into the run. Re-running
+    costs one process and keeps the setup in an interpreter that still exists. stdout/stderr are inherited, so the
+    caller sees the progress lines unchanged; subprocess.call (not os.execv) keeps this process alive to pass the
+    exit code back.
+    """
+    py = resolve_python(repo)
+    script = Path(repo) / "engine" / "xc2_setup.py"
+    cmd = [str(py), str(script)] + _restart_argv(argv, repo)
+    try:
+        return subprocess.call(cmd)
+    except OSError as exc:
+        sys.stderr.write("setup: cannot restart from %s with %s: %s\n" % (repo, py, exc))
+        return 2
+
+
 def main():
+    global PYTHON_EXE
     if "--emit-env" in sys.argv[1:]:
         # Prints GAME_ENV as KEY=VALUE lines. tools/run/play.ps1 sources this before launching, so a dev run gets the
         # same switches a package gets from launch.env - the profile no longer keeps a copy that can drift (2026-11-26:
@@ -2072,9 +2666,62 @@ def main():
         for key in sorted(GAME_ENV):
             print("%s=%s" % (key, GAME_ENV[key]))
         return 0
+    if "--check-manifest" in sys.argv[1:]:
+        cap = argparse.ArgumentParser(description="check install-manifest alignment for a package install")
+        cap.add_argument("--check-manifest", action="store_true")
+        cap.add_argument("--repo", required=True, help="the install root or its app/ folder")
+        cap.add_argument("--install", required=True)
+        cap.add_argument("--cpu", default=None)
+        cap.add_argument("--seed-legacy", action="store_true")
+        cap.add_argument("--package", action="store_true",
+                         help="this is a release install: an incomplete payload is broken-package, not checkout")
+        ca = cap.parse_args()
+        # A pure query: it never migrates (issue #92 phase 2), it only knows where the payload lives.
+        res = check_package_manifest(Path(ca.repo).resolve(), Path(ca.install).resolve(), cpu_var=ca.cpu,
+                                     seed_legacy=ca.seed_legacy, package=ca.package)
+        print(json.dumps(res, sort_keys=True))
+        return 0
+    if "--migrate-layout" in sys.argv[1:]:
+        # Moves a flat release package into <repo>/app and nothing else. Prints one JSON object on stdout; the
+        # launcher calls it on start when it finds the payload at the root (issue #92 phase 2), so a failure here
+        # has to leave the install exactly as it was and let the launcher keep running in legacy mode.
+        mlp = argparse.ArgumentParser(description="move a flat release package into <repo>/app")
+        mlp.add_argument("--migrate-layout", action="store_true")
+        mlp.add_argument("--repo", required=True, help="the install root (echoed back verbatim in the answer)")
+        ma = mlp.parse_args()
+        # "repo" in the answer is the path the caller passed, verbatim: it keeps its own state on that string, and
+        # resolve() would rewrite it (drive case, 8.3 names, symlinks) for no gain. The work uses the resolved path.
+        repo_arg = ma.repo
+        repo = Path(ma.repo).resolve()
+        before = set(_payload_dirs_in(repo))
+        payload = ensure_app_layout(repo)
+        after = set(_payload_dirs_in(repo))
+        moved = [d for d in package_payload_dirs() if d in before and d not in after]
+        # ok means "the payload sits in an app/ folder now": a migration this run did, one an earlier run did, or
+        # the caller handed us that folder itself. A flat root that could not be migrated is NOT ok - the install
+        # still runs that way, which is why the launcher reads ok=false as "stay in the legacy layout".
+        ok = (package_tools(repo / "app") is not None
+              or (repo.name.lower() == "app" and package_tools(repo) is not None))
+        # "version" is what this run recorded in <app>/.payload, or None when it recorded nothing (the install was
+        # already migrated, or the marker could not be written). Added field only: the Rust side reads the answer
+        # with serde(default), so an older launcher sees the same object it always did.
+        out = {"repo": repo_arg, "app": str(payload), "moved": moved, "ok": ok,
+               "version": PAYLOAD_MARKER_WRITTEN}
+        if not ok:
+            if package_tools(repo) is not None:
+                out["reason"] = "the payload is still in the flat layout: the migration did not finish"
+            else:
+                out["reason"] = ("not a release package: tools/python/python.exe, tools/build/zig/zig.exe "
+                                 "or runtime/xc2_rt.lib is missing")
+            # stdout carries the JSON the launcher parses; a human watching the console gets the same line.
+            sys.stderr.write("migrate-layout: %s\n" % out["reason"])
+        print(json.dumps(out, sort_keys=True))
+        return 0 if ok else 2
     ap = argparse.ArgumentParser(description="first run of the XC2 NS2 recompilation")
     ap.add_argument("--repo", required=True)
     ap.add_argument("--install", required=True)
+    ap.add_argument("--package", action="store_true",
+                    help="--repo is a release package; never fall back to the checkout path")
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--nup")
     g.add_argument("--dump")
@@ -2098,6 +2745,24 @@ def main():
     r.log("install %s" % install)
     r.log("input   %s" % (nup or dump or exefs_in))
 
+    # The zip is flat so the 0.3.1 launcher keeps installing it; the five payload folders move into app/ here, and
+    # everything below addresses repo = <root>/app (or the checkout root when this is a checkout). --install never
+    # changes: build products, the shader cache and the player's files stay at the root.
+    repo_in = repo
+    repo = ensure_app_layout(repo, r)
+    if repo != repo_in:
+        # This process just moved the payload out from under its own interpreter, so it cannot run the steps
+        # (see restart_from_payload). Only this line is logged: no status.json, no announce, no step - the child
+        # starts the run from the beginning, and its --repo is already app/, so it will not migrate again.
+        r.log("layout  %s (restarting with the interpreter that lives there now)" % repo)
+        return restart_from_payload(repo, sys.argv[1:])
+    r.log("layout  %s" % repo)
+    PYTHON_EXE = resolve_python(repo)
+    if (repo / "tools" / "python" / "python.exe").is_file():
+        # The launcher exports <root>/tools/python/python.exe on every start, so an install that was migrated by an
+        # earlier run still hands this process a dead path. Children inherit the variable; point it at the real one.
+        os.environ["XC2_PYTHON"] = str(PYTHON_EXE)
+
     # Two shapes of the same tree. A package carries runtime/xc2_rt.dll and tools/{python,build/zig}, so nothing is
     # built here and no toolchain has to exist; a checkout builds the runtime with cmake and clang-cl.
     tools = package_tools(repo)
@@ -2112,6 +2777,15 @@ def main():
             ("done", lambda: step_done_package(r, repo, install)),
         ]
     else:
+        # A release install whose payload is incomplete must not slide into the checkout path: a player machine has
+        # no cmake and no clang-cl, so every step would fail one at a time with a misleading message instead of
+        # "unpack the package again".
+        if a.package or repo.name.lower() == "app":
+            r.log("ERROR   %s is a release install but the package payload is incomplete" % repo)
+            r.log("        expected tools/python/python.exe, tools/build/zig/zig.exe and runtime/xc2_rt.lib")
+            r.log("        unpack the release package again over this folder; nothing was changed")
+            r.write_status(state="error", note="the package payload is incomplete")
+            return 2
         r.log("mode    checkout: the runtime is built here")
         import_toolchain(r)
         steps = [

@@ -99,6 +99,18 @@ if (Test-Path $conf) {
 Copy-Item $exe $Out -Force
 Say ("launcher      {0:N1} MB" -f ((Get-Item $exe).Length / 1MB))
 
+# The payload version, one line at the package root (#92 phase 2). The launcher compares it with the marker inside
+# app/ at startup, so a package a player unpacks by hand over an existing install replaces app/ instead of being
+# silently ignored - the install then runs the new build rather than the old one with no way to tell.
+$payloadVersion = if ($want) { [string]$want } elseif ($have) { [string]$have } else { '' }
+# A package without a usable version would be ignored by a hand-unpacking player (the launcher cannot tell it is
+# newer), which is the exact silent failure the marker exists to remove - so refuse to build one.
+if (-not $payloadVersion -or $payloadVersion -eq 'unknown') {
+    throw 'cannot tell the package version (tauri.conf.json has no version and the launcher reports none): PAYLOAD-VERSION is what decides whether a hand-unpacked package replaces app/'
+}
+Set-Content -LiteralPath (Join-Path $Out 'PAYLOAD-VERSION') -Value $payloadVersion -Encoding ascii
+Say ("version       {0} (PAYLOAD-VERSION)" -f $payloadVersion)
+
 # --- 2. the runtime, as a DLL and the import library to link against ---------------------------------------------
 $dll = Join-Path $root 'xc2\build\release\dll\xc2_rt.dll'
 $lib = Join-Path $root 'xc2\build\release\dll\xc2_rt.lib'
@@ -107,6 +119,15 @@ Need $lib 'xc2_rt.lib'
 New-Item -ItemType Directory -Force (Join-Path $Out 'runtime') | Out-Null
 Copy-Item $dll, $lib (Join-Path $Out 'runtime') -Force
 Say ("runtime       {0:N1} MB  (xc2_rt.dll + the import library)" -f (((Get-Item $dll).Length + (Get-Item $lib).Length) / 1MB))
+
+# The HUD and overlay text face (Source Han Sans SC, SIL OFL-1.1). One pan-CJK font covers Latin, kana, Hangul and the
+# CJK ideographs, so a machine with no Chinese or Korean system font still draws text instead of a row of '?'
+# (runtime/src/gfx/overlay.cpp). It goes in fonts/ next to the exe, the same folder the shared-font service reads.
+$overlayFont = Join-Path $root 'third_party\fefw-recomp\runtime\assets\fonts\SourceHanSansSC-Regular.otf'
+Need $overlayFont 'the bundled overlay font (third_party\fefw-recomp\runtime\assets\fonts)'
+New-Item -ItemType Directory -Force (Join-Path $Out 'fonts') | Out-Null
+Copy-Item $overlayFont (Join-Path $Out 'fonts') -Force
+Say ("fonts         {0:N1} MB  (Source Han Sans SC, OFL-1.1: HUD and overlay text)" -f ((Get-Item $overlayFont).Length / 1MB))
 
 # FFmpeg (GPL-3.0-or-later shared build): the film's hardware decoders (libavcodec + D3D11VA). The runtime loads them from
 # its own directory, so they go in runtime and the setup copies every runtime*.dll next to xc2_boot.exe. A package without
@@ -240,7 +261,7 @@ Say ("sources       {0:N1} MB  (hook tables, recompiler headers, the exe stub)" 
 # --- 5. licences -------------------------------------------------------------------------------------------------
 $lic = Join-Path $Out 'licenses'
 New-Item -ItemType Directory -Force $lic | Out-Null
-foreach ($f in @('LICENSE', 'THIRD_PARTY_NOTICES.md')) {
+foreach ($f in @('LICENSE', 'THIRD_PARTY_NOTICES.md', 'licenses\OFL-1.1.txt')) {
     $src = Join-Path $root $f
     if (Test-Path $src) { Copy-Item $src $lic -Force }
 }
