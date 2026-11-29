@@ -78,40 +78,114 @@ def has_backward_jump(body):
     return False
 
 
-def census(lift_dir, pool, allow_ctl=False, allow_vec=False):
-    """-> [(file, addr, start_line, end_line, statements)] for the requested pool."""
-    out = []
+CALL_TARGET_RE = re.compile(r'\bf_([0-9a-f]+)\(c\)')
+
+
+def _read_functions(lift_dir):
+    """-> {addr: (file, start_line, end_line, text)} for every lifted function in the directory."""
+    funcs = {}
     for name in sorted(f for f in os.listdir(lift_dir) if f.endswith('.cpp')):
         with open(os.path.join(lift_dir, name), 'r', encoding='utf-8', errors='replace') as f:
             lines = f.readlines()
         starts = [i for i, l in enumerate(lines) if l.startswith('void f_') or l.startswith('NX_OPTNONE void f_')]
         for k, i in enumerate(starts):
             end = starts[k + 1] if k + 1 < len(starts) else len(lines)
-            body = lines[i:end]
-            text = ''.join(body)
-            m = re.search(r'void (f_[0-9a-f]+)\(Ctx \*__restrict c\)', body[0])
+            m = re.search(r'void (f_([0-9a-f]+))\(Ctx \*__restrict c\)', lines[i])
             if not m:
                 continue
-            if CALL_RE.search(text):
-                continue
-            if not allow_vec and VEC_RE.search(text):
-                continue
-            has_mem = bool(MEM_RE.search(text))
-            if pool == 'pure' and has_mem:
-                continue
-            if pool == 'mem' and not has_mem:
-                continue
-            if not allow_ctl:
-                if 'goto ' in text or 'switch (' in text or 'while (' in text:
+            # A one-line body ("void f_x(Ctx *c) { f_y(c); }") has no line that is just a brace.
+            close = [j for j, l in enumerate(lines[i:end]) if l.rstrip('\r\n') == '}']
+            last = close[-1] if close else max(0, end - i - 1)
+            funcs[int(m.group(2), 16)] = (name, i, i + last + 1, ''.join(lines[i:i + last + 1]))
+    return funcs
+
+
+def _plain(text):
+    """No indirect call, no import, no guest hook: everything it does is either its own code or a direct call."""
+    return not ('call_indirect(' in text or 'host_import(' in text or 'guest_' in text
+                or 'nx_site_' in text or 'nx_hook_' in text or 'fps_c' in text)
+
+
+def _fits(text, pool, allow_ctl, allow_vec):
+    if not allow_vec and VEC_RE.search(text):
+        return False
+    has_mem = bool(MEM_RE.search(text))
+    if pool == 'pure' and has_mem:
+        return False
+    if pool == 'mem' and not has_mem:
+        return False
+    if not allow_ctl:
+        if 'goto ' in text or 'switch (' in text or 'while (' in text:
+            return False
+    elif has_backward_jump(text):
+        return False
+    stmts = sum(1 for l in text.splitlines() if l.strip().endswith(';')
+                and not l.strip().startswith('c->fn =') and l.strip() != 'return;')
+    return stmts >= 2
+
+
+def closure_of(addr, funcs, cap=3):
+    """Every function reachable from addr by direct calls, or None if the tree is not usable.
+
+    Not usable means: it reaches something not plain (an import, an indirect call, a guest hook), it is deeper than
+    the cap, or it recurses. Recursion is excluded because a mistake in the closure is hardest to see there."""
+    seen, level, frontier = {addr}, 0, [addr]
+    while frontier and level < cap:
+        nxt = []
+        for a in frontier:
+            text = funcs[a][3]
+            if not _plain(text):
+                return None
+            for t in {int(x, 16) for x in CALL_TARGET_RE.findall(text)}:
+                if t not in funcs or not _plain(funcs[t][3]):
+                    return None
+                # The entry was checked by _fits, but a CALLEE with a backward branch is a loop too - and the host has
+                # no instruction budget, so it would hang instead of failing. This is not hypothetical: it hung the
+                # first recursive-closure run.
+                if has_backward_jump(funcs[t][3]):
+                    return None
+                if t in seen:
                     continue
-            elif has_backward_jump(text):
+                seen.add(t)
+                nxt.append(t)
+        frontier = nxt
+        level += 1
+    if frontier:
+        for a in frontier:
+            if {int(x, 16) for x in CALL_TARGET_RE.findall(funcs[a][3])} - seen:
+                return None                      # still deeper than the cap
+    return seen
+
+
+def census(lift_dir, pool, allow_ctl=False, allow_vec=False, closure=False):
+    """-> ([(file, addr, start_line, end_line, statements, targets)], {addr: (file, a, b, text)}).
+
+    closure=False: leaf functions only - nothing to call.
+    closure=True : functions whose every direct call goes to a leaf that passes the same filters, so the callee can be
+    extracted alongside the caller and both sides run it. A call to a function that itself calls something is out: the
+    callee would then need its own closure, and that is the next step, not this one.
+    """
+    funcs = _read_functions(lift_dir)
+    leaves = {a for a, (_f, _s, _e, t) in funcs.items()
+              if _plain(t) and not CALL_TARGET_RE.search(t) and _fits(t, pool, allow_ctl, allow_vec)}
+    out = []
+    for a, (name, start, end, text) in funcs.items():
+        if not _plain(text) or not _fits(text, pool, allow_ctl, allow_vec):
+            continue
+        targets = tuple(sorted({int(t, 16) for t in CALL_TARGET_RE.findall(text)}))
+        if closure:
+            if not targets:
                 continue
-            stmts = sum(1 for l in body if l.strip().endswith(';') and not l.strip().startswith('c->fn =') and l.strip() != 'return;')
-            if stmts < 2:
+            full = closure_of(a, funcs)
+            if full is None:
                 continue
-            last = max(j for j, l in enumerate(body) if l.rstrip('\r\n') == '}')
-            out.append((name, int(m.group(1)[2:], 16), i, i + last + 1, stmts))
-    return out
+            targets = tuple(sorted(full - {a}))
+        elif targets:
+            continue
+        stmts = sum(1 for l in text.splitlines() if l.strip().endswith(';')
+                    and not l.strip().startswith('c->fn =') and l.strip() != 'return;')
+        out.append((name, a, start, end, stmts, targets))
+    return out, funcs
 
 
 def sample(pool, n, seed):
@@ -131,17 +205,28 @@ def sample(pool, n, seed):
     return picked[:n]
 
 
-def extract(lift_dir, entries):
-    parts, table = [], []
-    for name, addr, a, b, _ in entries:
-        with open(os.path.join(lift_dir, name), 'r', encoding='utf-8', errors='replace') as f:
-            lines = f.readlines()
-        body = ''.join(lines[a:b])
-        if not body.rstrip().endswith('}'):
-            raise RuntimeError('could not slice %s from %s' % (hex(addr), name))
-        parts.append('// from lift/%s\n%s' % (name, body))
+def extract(entries, funcs):
+    """The selected functions PLUS every leaf they call: the callee is compiled in, so both sides run it for real.
+
+    Nothing is stubbed. A stub would make the lifted side skip work the reference still does, which is a guaranteed
+    false difference - the opposite of what this harness is for."""
+    parts, table, emitted = [], [], set()
+    for _name, addr, _a, _b, _s, targets in entries:
+        for a in (addr,) + tuple(targets):
+            if a in emitted:
+                continue
+            if a not in funcs:
+                raise RuntimeError('callee f_%x of f_%x is not in the lift output' % (a, addr))
+            name, start, end, text = funcs[a]
+            if not text.rstrip().endswith('}'):
+                raise RuntimeError('could not slice %s from %s' % (hex(a), name))
+            emitted.add(a)
+            parts.append('// from lift/%s\n%s' % (name, text))
         table.append('  { 0x%xULL, f_%x },' % (addr, addr))
-    return '\n'.join(parts), '\n'.join(table)
+    # The lift output gets its prototypes from the generated funcs.h; a hand-built translation unit has to declare them
+    # itself, or a caller emitted before its callee does not compile.
+    decls = '\n'.join('void f_%x(Ctx *__restrict c);' % a for a in sorted(emitted))
+    return decls + '\n\n' + '\n'.join(parts), '\n'.join(table)
 
 
 def build(gen_cpp, exe, nx_env):
@@ -162,6 +247,8 @@ def main():
     ap.add_argument('--pool', choices=['pure', 'mem'], default='pure')
     ap.add_argument('--allow-ctl', action='store_true', help='allow control flow (no backward branches: no loops)')
     ap.add_argument('--allow-vec', action='store_true', help='allow vector registers')
+    ap.add_argument('--closure', action='store_true',
+                    help='also test functions that call leaves: the callee is extracted and both sides run it')
     ap.add_argument('--n', type=int, default=20)
     ap.add_argument('--seed', type=int, default=1)
     ap.add_argument('--work', default=os.path.join(REPO, 'work', 'difftest-func'))
@@ -171,14 +258,14 @@ def main():
     os.makedirs(a.work, exist_ok=True)
 
     print('censusing %s (pool %s) ...' % (a.lift, a.pool))
-    pool = census(a.lift, a.pool, a.allow_ctl, a.allow_vec)
-    print('  testable pool: %d functions (ctl=%s vec=%s)' % (len(pool), a.allow_ctl, a.allow_vec))
+    pool, all_funcs = census(a.lift, a.pool, a.allow_ctl, a.allow_vec, a.closure)
+    print('  testable pool: %d functions (ctl=%s vec=%s closure=%s)' % (len(pool), a.allow_ctl, a.allow_vec, a.closure))
     if not pool:
         raise SystemExit('empty pool')
     entries = sample(pool, a.n, a.seed)
     print('  sampled %d: %s' % (len(entries), ', '.join('f_%x' % e[1] for e in entries[:6]) + (' ...' if len(entries) > 6 else '')))
 
-    body, table = extract(a.lift, entries)
+    body, table = extract(entries, all_funcs)
     gen = os.path.join(a.work, 'gen_func.cpp')
     with open(gen, 'w', encoding='utf-8') as f:
         f.write('// generated by func_diff.py\n#include <nxrecomp/cxx.h>\n\n')
@@ -207,7 +294,7 @@ def main():
     # ---- states ---------------------------------------------------------------------------------------------
     rng = random.Random(a.seed * 7919 + 17)
     states, recs = [], []
-    for _name, addr, _a, _b, _s in entries:
+    for _name, addr, _a, _b, _s, _tg in entries:
         if a.pool == 'mem':
             # 8-byte aligned: AArch64 requires natural alignment for exclusive accesses (ldaxr/stlxr, and the host
             # atomics the lifter emits for them), and Unicorn faults on a misaligned one where the host does not. An
@@ -314,7 +401,7 @@ def main():
     fails = []
     skips = {'in window': 0, 'in image': 0, 'elsewhere': 0, 'no address': 0}
     skip_examples = []
-    for idx, (_name, addr, _a, _b, stmts) in enumerate(entries):
+    for idx, (_name, addr, _a, _b, stmts, _tg) in enumerate(entries):
         hs, hx, hsp, hv, hn, hcrc, hfault = host[idx]
         rs, rx, rsp, rv, rn, rcrc = results[idx]
         if hs == 1 and rs == 1:

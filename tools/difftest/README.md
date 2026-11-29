@@ -144,6 +144,31 @@ branches, conditional branches and resolved jump tables all run on both sides. *
 The skips are cases where **both** sides faulted, at an address that is neither in the window nor in the image - a
 value the function loaded and used as a pointer, which in the real game is set up at run time. 40/500 is the price of
 not having a guest environment; it is reported, not hidden.
+### Pool 3: functions that call other functions (`--closure`)
+
+76% of the module's functions call another function, and a **stub cannot help them**: the lifted side would skip work the
+reference still does, which is a guaranteed false difference. The callee has to be compiled in and run on both sides.
+
+`--closure` extracts the caller **and its whole call tree** into the same translation unit, so `f_target(c)` resolves
+and Unicorn executes the same guest code. The tree is bounded: depth 3, every member plain (no import, no indirect
+call, no guest hook), and **no member with a backward branch** - the entry was already checked, but a *callee* with a
+loop hangs the host, which has no instruction budget. That one is not hypothetical: it hung the first recursive run.
+
+| sample | pool | identical | different | skipped |
+|---|---|---|---|---|
+| `--n 200 --closure --allow-ctl --allow-vec` (seed 7) | 2,034 | **152** | 0 | 48 |
+
+The skip rate is higher than the leaf pools (24% against 9%): a function that calls out is likelier to chase a
+pointer that the real game sets up at run time.
+
+### Where that leaves the coverage
+
+| pool | functions |
+|---|---|
+| leaf, no guest memory | 775 |
+| leaf, guest memory, control flow, vectors | 4,744 |
+| callers, closure depth 3 | 2,034 |
+| **total** | **7,553 of 48,972 = 15.4%** |
 
 ### Three "differences" that were the harness, not the lifter
 
