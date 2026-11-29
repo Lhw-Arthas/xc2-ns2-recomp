@@ -35,20 +35,26 @@ The projection-jitter hook was only installed on one branch and read the ini str
 
 A device loss at 4K looks identical whether the submission was bad or the heap was full. The dump (and the freeze report) now carries a `VRAM: used / total, pool copies, capture on/off, scene scale, output scale` line, so a report answers that question without a second round trip.
 
-### 6. Upgrades verify themselves ([#92](https://github.com/weile10000/xc2-ns2-recomp/issues/92), [#98](https://github.com/weile10000/xc2-ns2-recomp/pull/98))
+### 6. Upgrades verify themselves, and Play refuses a half-upgraded build ([#92](https://github.com/weile10000/xc2-ns2-recomp/issues/92), [#98](https://github.com/weile10000/xc2-ns2-recomp/pull/98), [#100](https://github.com/weile10000/xc2-ns2-recomp/pull/100))
 
-Setup now keeps a content-hashed `build/install-manifest.json` covering `lift`, `link`, `shaders` and `prefill`. A routine runtime-only update no longer forces a relink or a shader prefill pass, and an existing install is seeded from what it already has instead of being asked to rebuild from scratch. This release only ships the foundation — the launcher-side gate arrives in the next one.
+Setup keeps a content-hashed `build/install-manifest.json` covering `lift`, `link`, `shaders` and `prefill`, so a routine runtime-only update no longer forces a relink or a shader prefill pass, and an existing install is seeded from what it already has instead of being rebuilt from scratch.
 
-### 7. Smaller things
+The launcher now acts on it. **About → Install update** syncs the new `runtime/*.dll` beside `xc2_boot.exe` while it installs (removing only DLLs a previous package shipped, never ones you added), and the **Play** button checks the manifest first: if an upgrade still needs a step, it turns into **Finish upgrade** and runs only the stale ones, so a half-upgraded install can no longer start a mixed build. A manifest that cannot be read is treated as "unknown, let them play" rather than a block, so a transient file lock never locks anyone out.
 
-- **3D navigation banner and F3 toast are localised** (EN / JA / ZH), and the language fallback now follows the registered `[xc2] voice_lang` key.
+### 7. One font that covers every language
+
+The HUD and the F1 overlay used to borrow whatever CJK font Windows happened to have. With a Korean game language that meant a row of `?` for every map, sub-area and landmark name the game supplies, and on a clean English Windows there was no Chinese font at all. This build ships **Source Han Sans SC** (SIL OFL-1.1, unmodified, 15.8 MB) as `fonts/SourceHanSansSC-Regular.otf` and uses it as the fallback: system fonts still win where they exist, so nothing changes on a machine that has them, and the bundled face is only read when the system chain cannot draw Hangul, kana or an ideograph.
+
+### 8. Smaller things
+
+- **The 3D navigation overlay speaks the game's language**: banner labels, the F3 toast and the key hint are localised for all eleven shipped languages (EN, JA, zh-Hans, zh-Hant, KO, FR, DE, IT, ES). The language now comes from the same resolution the game itself uses — `[system] language`, else your pick in the launcher, else Windows — instead of the voice-language key, which left an English banner over a Chinese UI.
 - **Six missing Blade portraits**: KOS-MOS now reads `face.wilay`; five basic rare Blades that have no cell there and T-elos read the BC7 menu atlas `mnu_face.wilay`.
 - **Voice line recovery**: events that store each take with a single-letter suffix (`…a` / `…b` / `…c`) were being skipped wholesale. The manifest grows from 15,246 to **16,236** lines; Hana-JS alone recovers ~269.
 - **Setup writes relative paths** into `nxrt.ini` (`exefs`, `romfs`, `dlc`, `save_dir`), so a moved install folder still finds its own files and its saves.
 
 ## Installing / Upgrading to v0.3.1
 
-- **From `v0.3.0` (recommended)**: **About → Check now → Install update**, then let the launcher finish. This release is the first one that checks whether an existing install still matches the package, so if it says anything needs finishing, press the button it offers. A manual "extract over the old folder" upgrade works the same way.
+- **From `v0.3.0` (recommended)**: **About → Check now → Install update**. This is the first release whose updater syncs the new `runtime/*.dll` beside `xc2_boot.exe` itself, and the first that gates **Play** on the result: if a step is still stale the button reads **Finish upgrade** and only that step runs. Extracting the new zip over the old folder does the same thing.
 - **Clean install**: extract `XC2-package-dist-0.3.1.zip` into a new empty folder, launch `xc2-launcher.exe`, pick your own 3.0.1 dump, press **Set up**. On the very first launch the window may stay black for ~20–30 seconds while the driver compiles pipelines — wait, do not force-close.
 - **From `v0.2.x`**: clean install is strongly recommended; use **Play → Import saves** to bring your progress over.
 
@@ -105,20 +111,26 @@ FSR 4.1.2 输出的 `RGBA16F` 里 `alpha` 恒为 `0.0`（TAAU 是 `>= 1.0`）。
 
 4K 下丢设备，可能是提交非法，也可能是显存堆爆，光看日志分不出来。现在 dump 和冻结报告里多一行 `VRAM: 已用 / 总量、pool copies、capture 开关、场景缩放、输出缩放`，一份报告就能定性，不用再来回问一轮。
 
-### 6. 升级路径自带校验（[#92](https://github.com/weile10000/xc2-ns2-recomp/issues/92)、[#98](https://github.com/weile10000/xc2-ns2-recomp/pull/98)）
+### 6. 升级路径自带校验，半升级的构建进不去游戏（[#92](https://github.com/weile10000/xc2-ns2-recomp/issues/92)、[#98](https://github.com/weile10000/xc2-ns2-recomp/pull/98)、[#100](https://github.com/weile10000/xc2-ns2-recomp/pull/100)）
 
-构建目录里现在有一份内容哈希清单 `build/install-manifest.json`，覆盖 `lift` / `link` / `shaders` / `prefill` 四段。纯运行时的小版本更新不再强制重链、也不强制重跑着色器 prefill；老安装会按现有内容自动接管，不会让你白重编一遍。这一版只带底座，启动器侧的「完成升级」门禁在下一版。
+构建目录里现在有一份内容哈希清单 `build/install-manifest.json`，覆盖 `lift` / `link` / `shaders` / `prefill` 四段。纯运行时的小版本更新不再强制重链、也不强制重跑着色器 prefill；老安装会按现有内容自动接管，不会让你白重编一遍。
 
-### 7. 其他
+启动器现在会真正用它：**关于 → 安装更新** 在安装过程中直接把新版 `runtime/*.dll` 同步到 `xc2_boot.exe` 旁边（只删上一版包内带过的 DLL，你自己放的绝不动），**「游玩」按钮**会先核清单——如果升级还差步骤，按钮变成「**完成升级**」，只跑缺的那几步，半升级的安装再也进不了混搭构建。清单读不出来时按「未知、放行」处理而不是拦人，一次瞬时文件占用不会把人锁在门外。
 
-- **3D 导航横幅与 F3 提示已本地化**（英 / 日 / 中），语言回退改为跟随已注册的 `[xc2] voice_lang`。
+### 7. 一套字体覆盖所有语言
+
+HUD 和 F1 浮层此前只能借 Windows 上碰巧有的中文字体。韩语界面下，游戏给出的地图名、子区域名、地标名会整排显示成 `?`；干净的英文版 Windows 上更是一个中文字体都没有。这一版内置 **思源黑体 SC**（SIL OFL-1.1，未修改，15.8 MB），放在 `fonts/SourceHanSansSC-Regular.otf` 作为兜底：有系统字体的机器仍用系统字体，观感完全不变；只有在系统字体画不出韩文、假名或汉字时才会读取它。
+
+### 8. 其他
+
+- **3D 导航浮层改用游戏本身的界面语言**：横幅标签、F3 提示和按键说明覆盖全部 11 种发售语言（英、日、简中、繁中、韩、法、德、意、西）。语言来源也改成和游戏一致——`[system] language` → 启动器里选的语言 → Windows，而不再读语音语言那个键（之前中文界面配英文语音就会出英文横幅）。
 - **补齐六个头像**：KOS-MOS 走 `face.wilay`；五个基础稀有异刃与 T-elos 走 BC7 菜单图集 `mnu_face.wilay`。
 - **语音找回**：把每个 take 存成单字母后缀（`…a` / `…b` / `…c`）的事件此前被整批跳过。清单从 15,246 条涨到 **16,236** 条，仅花JS 一个角色就找回约 269 条。
 - **构建写相对路径**：`nxrt.ini` 里的 `exefs`、`romfs`、`dlc`、`save_dir` 都写成相对安装目录，整个文件夹搬走后游戏和存档都还能找到自己。
 
 ## 安装 / 升级到 v0.3.1
 
-- **从 `v0.3.0` 升级（推荐）**：**关于 → 检查更新 → 安装更新**，然后让启动器把流程走完。这是第一个会校验「现有安装和包是否还对得上」的版本，如果它提示还有步骤没完成，按它给的按钮点一下就行。手动「解压覆盖旧目录」同理。
+- **从 `v0.3.0` 升级（推荐）**：**关于 → 检查更新 → 安装更新**。这是第一个更新器会自己把新版 `runtime/*.dll` 同步到 `xc2_boot.exe` 旁边的版本，也是第一个会拿结果去卡「游玩」的版本：如果还有步骤没做完，按钮会显示「**完成升级**」，点了只跑缺的那步。手动「解压覆盖旧目录」效果相同。
 - **全新安装**：把 `XC2-package-dist-0.3.1.zip` 解压到新的空文件夹，打开 `xc2-launcher.exe`，指定你自己的 3.0.1 Dump，点 **「开始构建」**。首次启动画面可能黑 20–30 秒（驱动在编译管线），等一下，别强杀。
 - **从 `v0.2.x` 升级**：仍建议全新安装，用 **「游玩 → 导入存档」** 迁移进度。
 
