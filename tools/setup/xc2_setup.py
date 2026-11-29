@@ -2311,6 +2311,22 @@ def prefill_failure(log_path):
     return reason, short, hint
 
 
+def prefill_stderr_reason(path):
+    """The last non-empty line the prefill wrote to stderr, for a run whose own log stops before naming a reason.
+
+    die() prints there and exits, and nothing of it reaches the runtime's log file, so a start-up failure looked like
+    "it crashed, no reason" - the shape issue #122 arrived in. Returns "" when the file is absent or empty.
+    """
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    for line in reversed([l.strip() for l in text.splitlines()]):
+        if line:
+            return line[:200]
+    return ""
+
+
 def prefill_package(r, repo, install, py, harness, spirv, seconds=40, jobs=0):
     """Run the game headless once and translate whatever the archive scan could not name.
 
@@ -2339,17 +2355,35 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=40, jobs=0):
         "NXRT_FS_SAVE_DIR": str(install / "save"),
     }
     log = install / "setup" / "prefill.log"
+    errlog = install / "setup" / "prefill.err.txt"
     patched = install / "build" / "exefs-patched"
     exefs_dir = patched if (patched / "m3_state.json").is_file() and (patched / "main").is_file() else install / "exefs"
     argv = [str(exe), "--exefs", str(exefs_dir), "--link", "host", "--gfx", "headless", "--log", str(log)]
+    # rtld and main are the two modules every build loads first; a copy that lost them (an upgrade that moved the
+    # ExeFS, a half-finished junction) fails inside the loader, and the loader's message used to be discarded with
+    # stderr - so the pass looked like a crash with no cause (issue #122). Say it here instead.
+    absent = [m for m in ("rtld", "main") if not (exefs_dir / m).is_file()]
+    if absent:
+        r.log("  prefill: the ExeFS at %s is missing %s" % (exefs_dir, ", ".join(absent)))
+        return "the ExeFS the prefill loads from is incomplete (%s missing in %s)" % (", ".join(absent), exefs_dir)
     r.log("  prefill: the game runs headless for up to %d s to name the blocks no file contains" % seconds)
     full = os.environ.copy()
     full.update(launch_env(install))
     full.update(env)
+    # The runtime writes its own log file; stderr carries what cannot reach it, which is exactly the fatal line a
+    # start-up failure prints (die(): "module file not found: <exefs>\\rtld"). It used to go to DEVNULL, so a crash
+    # reached the setup page as a bare exit code and the reason was lost (issue #122).
+    try:
+        errlog.parent.mkdir(parents=True, exist_ok=True)
+        errfile = open(errlog, "wb")
+    except OSError:
+        errfile = subprocess.DEVNULL
     try:
         p = subprocess.Popen(argv, cwd=str(install), env=full,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                             stdout=subprocess.DEVNULL, stderr=errfile)
     except OSError as e:
+        if hasattr(errfile, "close"):
+            errfile.close()
         r.log("  prefill: could not start the game (%s); the cache stays as the archive left it" % e)
         return "the headless prefill could not start: %s" % e
     started_wait = time.time()
@@ -2386,6 +2420,8 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=40, jobs=0):
     if killed:
         p.kill()
         p.wait()
+    if hasattr(errfile, "close"):
+        errfile.close()
     blocks = sorted(missing.glob("code_*.bin"))
     r.log("  prefill: collected %d block(s)" % len(blocks))
     if not blocks:
@@ -2393,6 +2429,8 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=40, jobs=0):
         # switches went unnoticed. The failure is the case the reports called "stuck at the prefill step" - the reason
         # is in the run's own log, and the page used to show only an exit code.
         reason, short, hint = prefill_failure(log)
+        if not reason:
+            reason = prefill_stderr_reason(errlog)
         if reason or hint or (not killed and finished != 0):
             r.log("  prefill: the headless run named no block - the cache stays as the archive left it")
             if finished is not None and finished != 0:

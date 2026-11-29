@@ -327,7 +327,11 @@ static ModuleTable module_table() { return ModuleTable{kModules, int(sizeof(kMod
     std::fputc('\n', stderr);
     va_end(ap);
     nxrt::log_flush();
-    std::exit(2);
+    // A start-up failure must not run teardown. By the time die() is reachable the NVN back end is up and the shader
+    // preload has six threads running, and their static destructors abort() inside std::exit - so the process died with
+    // 0xC0000409 instead of 2 and the line above was the only clue (issue #122: setup reported "prefill crashed
+    // (0xC0000409)" and the real reason, "module file not found: <exefs>\\rtld", sat on a stderr the setup discarded).
+    std::_Exit(2);
 }
 
 bool file_exists(const std::string &p) {
