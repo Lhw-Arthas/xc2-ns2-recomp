@@ -26,7 +26,8 @@ sys.path.insert(0, str(SCRIPT_DIR))
 import extract_bdat_speakers as ebs
 
 # Language code in /bdat/<code>/common_ms.bdat -> pack language key
-BDAT_LANG = {"jp": "ja", "gb": "en", "cn": "zh_hans", "tw": "zh_hant"}
+BDAT_LANG = {"jp": "ja", "gb": "en", "cn": "zh_hans", "tw": "zh_hant",
+             "kr": "ko", "fr": "fr", "ge": "de", "it": "it", "sp": "es"}
 
 PLACEHOLDER_MARKS = ("\u4eee", "\u524a\u9664")  # (kari) provisional marker, (sakujo) deleted row
 
