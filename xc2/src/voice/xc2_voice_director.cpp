@@ -24,15 +24,40 @@ float ease_out_cubic(float t) {
 // version counted codepoints and picked the cap from the configured language, which is wrong for any
 // pack that is not one of the four built-in ones.
 std::string truncate_units(const std::string& s, size_t max_units) {
-    size_t units = 0;
-    size_t i = 0;
-    while (i < s.size()) {
+    size_t total = 0;
+    for (size_t i = 0; i < s.size();) {
         uint32_t cp = 0;
-        const size_t len = utf8_decode(s, i, cp);
+        i += utf8_decode(s, i, cp);
+        total += is_wide_codepoint(cp) ? 2u : 1u;
+    }
+    if (total <= max_units) return s;
+
+    if (!is_rtl_text(s)) {
+        size_t units = 0;
+        size_t i = 0;
+        while (i < s.size()) {
+            uint32_t cp = 0;
+            const size_t len = utf8_decode(s, i, cp);
+            const size_t w = is_wide_codepoint(cp) ? 2u : 1u;
+            if (units + w > max_units) return s.substr(0, i) + "...";
+            units += w;
+            i += len;
+        }
+        return s;
+    }
+    // Right-to-left text in visual order: the head of the string is the end of the sentence, so keep
+    // the tail (where the sentence starts) and put the ellipsis on the left where it was cut.
+    size_t units = 0;
+    size_t end = s.size();
+    while (end > 0) {
+        size_t start = end - 1;
+        while (start > 0 && (static_cast<unsigned char>(s[start]) & 0xC0u) == 0x80u) --start;
+        uint32_t cp = 0;
+        utf8_decode(s, start, cp);
         const size_t w = is_wide_codepoint(cp) ? 2u : 1u;
-        if (units + w > max_units) return s.substr(0, i) + "...";
+        if (units + w > max_units) return "..." + s.substr(end);
         units += w;
-        i += len;
+        end = start;
     }
     return s;
 }

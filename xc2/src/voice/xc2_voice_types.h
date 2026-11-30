@@ -177,6 +177,31 @@ inline bool is_wide_codepoint(uint32_t cp) {
         || (cp >= 0x20000u && cp <= 0x3FFFDau);  // CJK Ext B and beyond
 }
 
+// Right-to-left scripts. A pack may store its text in visual order (the Arabic pack does: the first
+// codepoint is the leftmost glyph, so the sentence ENDS at the head of the string), which changes both
+// where a truncation belongs and how the line should be aligned.
+inline bool is_rtl_codepoint(uint32_t cp) {
+    return (cp >= 0x0590u && cp <= 0x05FFu)      // Hebrew
+        || (cp >= 0x0600u && cp <= 0x06FFu)      // Arabic
+        || (cp >= 0x0700u && cp <= 0x074Fu)      // Syriac
+        || (cp >= 0x0750u && cp <= 0x077Fu)      // Arabic Supplement
+        || (cp >= 0x0780u && cp <= 0x07BFu)      // Thaana
+        || (cp >= 0x08A0u && cp <= 0x08FFu)      // Arabic Extended-A
+        || (cp >= 0xFB1Du && cp <= 0xFDFFu)      // Hebrew / Arabic presentation forms A
+        || (cp >= 0xFE70u && cp <= 0xFEFFu);     // Arabic presentation forms B
+}
+
+// The paragraph direction is the direction of its first non-space codepoint.
+inline bool is_rtl_text(const std::string& s) {
+    for (size_t i = 0; i < s.size();) {
+        uint32_t cp = 0;
+        i += utf8_decode(s, i, cp);
+        if (cp == 0x20u || cp == 0x00A0u) continue;
+        return is_rtl_codepoint(cp);
+    }
+    return false;
+}
+
 inline size_t text_width_units(const std::string& s) {
     size_t units = 0;
     for (size_t i = 0; i < s.size();) {
