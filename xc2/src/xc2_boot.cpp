@@ -1738,6 +1738,10 @@ static void arm_native_res(uint64_t main_base) {
 // this performs exact 1-tick PLL-smoothed visual interpolation of POL_ring_v2's vertices on every render-frame VB submit
 // (main+0x920630), reusing the game's own triple-buffered GPU VB rotation.
 static void arm_qte_ring_smooth(uint64_t main_base) {
+    if (!nxrt::config_get_bool("gfx", "qte_ring_smooth", true)) {
+        NXLOG_I("xc2", "qte ring smooth: off ([gfx] qte_ring_smooth = 0)");
+        return;
+    }
     struct RingTrack {
         uint64_t ring_obj = 0;
         uint64_t gpu_mesh = 0;
