@@ -2,17 +2,11 @@
 
 > **Built out of love. Please support the official release and the future of the Xenoblade series.**
 
-The overlay could draw English, Japanese, Chinese and Korean, and that was the end of it. Anything
-else hit a width rule that assumed "not English" meant Chinese, and got its combat lines cut at 28
-characters — Latin scripts first, because they overflow that almost immediately.
+The overlay could draw English, Japanese, Chinese and Korean, and that was the end of it. Anything else hit a width rule that assumed "not English" meant Chinese, and got its combat lines cut at 28 characters — Latin scripts first, because they overflow that almost immediately.
 
-Right-to-left scripts were worse. They were not cut short so much as cut at the wrong end: an
-over-long line showed the end of the sentence with the ellipsis where the sentence began, and a
-short one sat against the portrait with the rest of the plate empty.
+Right-to-left scripts were worse. They were not cut short so much as cut at the wrong end: an over-long line showed the end of the sentence with the ellipsis where the sentence began, and a short one sat against the portrait with the rest of the plate empty.
 
-Both are fixed. The overlay now measures text by what it is rather than by the language code, and
-reads direction from the first strong character of each line, so Arabic and any other right-to-left
-script land on the right side of the card.
+Both are fixed. The overlay now measures text by what it is rather than by the language code, and reads direction from the first strong character of each line, so Arabic and any other right-to-left script land on the right side of the card.
 
 ## Which file do I download?
 
@@ -27,91 +21,53 @@ script land on the right side of the card.
 
 ### A right-to-left line is no longer truncated from the wrong end
 
-A pack may store its text in visual order, so the first character in the file is the leftmost glyph
-on screen — which for a right-to-left line means the string *begins* with the sentence's final
-punctuation. The old truncator kept the head of the string and appended the ellipsis, so an
-over-long line showed the **end** of the sentence with the ellipsis where the sentence **began**.
+A pack may store its text in visual order, so the first character in the file is the leftmost glyph on screen — which for a right-to-left line means the string *begins* with the sentence's final punctuation. The old truncator kept the head of the string and appended the ellipsis, so an over-long line showed the **end** of the sentence with the ellipsis where the sentence **began**.
 
-It now keeps the tail — the start of the sentence — and puts the ellipsis at the head. The rule
-covers any right-to-left pack, not one specific language.
+It now keeps the tail — the start of the sentence — and puts the ellipsis at the head. The rule covers any right-to-left pack, not one specific language.
 
 ### The bottom subtitle plate right-aligns right-to-left text
 
-The plate drew its speaker name and body from the left edge. A short right-to-left line therefore
-hugged the portrait with the rest of the plate empty. Right-to-left lines are now right-aligned
-inside the plate, and the speaker underline is mirrored so it still fades away from the text.
+The plate drew its speaker name and body from the left edge. A short right-to-left line therefore hugged the portrait with the rest of the plate empty. Right-to-left lines are now right-aligned inside the plate, and the speaker underline is mirrored so it still fades away from the text.
 
-Combat cards keep their left alignment on purpose: they are left-weighted by design, with the
-portrait on the left and a gradient fading out to the right.
+Combat cards keep their left alignment on purpose: they are left-weighted by design, with the portrait on the left and a gradient fading out to the right.
 
 ### Direction comes from the first *strong* character
 
-A right-to-left line stored in visual order usually starts with `.` or `!`, because that is the
-leftmost glyph. Reading the first non-space codepoint therefore classified exactly those lines as
-left-to-right, and both fixes above silently did nothing for them. The probe now follows the Unicode
-rule and skips neutrals — punctuation, digits, whitespace — until it finds the first character that
-actually carries a direction.
+A right-to-left line stored in visual order usually starts with `.` or `!`, because that is the leftmost glyph. Reading the first non-space codepoint therefore classified exactly those lines as left-to-right, and both fixes above silently did nothing for them. The probe now follows the Unicode rule and skips neutrals — punctuation, digits, whitespace — until it finds the first character that actually carries a direction.
 
 Direction is decided per line, so a single pack can mix scripts.
 
 ### Combat lines are measured by what the text is, not by the language code
 
-This was the bigger bug, and it hit every pack that was not English or Japanese. The truncation
-width came from the configured language: `56` codepoints for English, `28` for everything else,
-because the code assumed "not English" meant Chinese. A Latin-script pack fell into that branch and
-had its combat lines cut at **28 characters**, which English-length text overflows almost
-immediately.
+This was the bigger bug, and it hit every pack that was not English or Japanese. The truncation width came from the configured language: `56` codepoints for English, `28` for everything else, because the code assumed "not English" meant Chinese. A Latin-script pack fell into that branch and had its combat lines cut at **28 characters**, which English-length text overflows almost immediately.
 
-Width now comes from the text. A CJK ideograph, a kana or a Hangul syllable counts as two
-half-width units and everything else counts as one, so a card holds 28 ideographs or 56 Latin
-letters whichever pack is loaded, and a mixed line is cut where the space actually runs out.
-Reading time is summed the same way. A language code that is not `en`/`ja`/`zh` now gets the
-Latin label set instead of the Chinese one.
+Width now comes from the text. A CJK ideograph, a kana or a Hangul syllable counts as two half-width units and everything else counts as one, so a card holds 28 ideographs or 56 Latin letters whichever pack is loaded, and a mixed line is cut where the space actually runs out. Reading time is summed the same way. A language code that is not `en`/`ja`/`zh` now gets the Latin label set instead of the Chinese one.
 
-Measured in game with an English pack installed as `fr.json`: a 36-character combat line rendered
-in full, with none of the ellipsis the old 28-codepoint cap always added, and the F5 toast came out
-in English.
+Measured in game with an English pack installed as `fr.json`: a 36-character combat line rendered in full, with none of the ellipsis the old 28-codepoint cap always added, and the F5 toast came out in English.
 
 ### The subtitle language selector lists what you actually have
 
-It used to offer the four built-in languages, and opening and saving the settings page forced an
-unknown `voice_lang` back to `zh_hans` — which silently switched a player's installed pack off.
+It used to offer the four built-in languages, and opening and saving the settings page forced an unknown `voice_lang` back to `zh_hans` — which silently switched a player's installed pack off.
 
-The selector now reads `voice_subtitles/` and lists every pack present, so a language that is not
-one of the four built-ins can be picked from Settings instead of editing `nxrt.ini` by hand. The
-pack file is still `<code>.json` with no registry; nothing else changed.
+The selector now reads `voice_subtitles/` and lists every pack present, so a language that is not one of the four built-ins can be picked from Settings instead of editing `nxrt.ini` by hand. The pack file is still `<code>.json` with no registry; nothing else changed.
 
-Packs are separate downloads — this release only changes how one is selected. If you already have
-one in `voice_subtitles/`, it will show up in the list. If you do not, nothing changes for you.
+Packs are separate downloads — this release only changes how one is selected. If you already have one in `voice_subtitles/`, it will show up in the list. If you do not, nothing changes for you.
 
 ## A note on what this does not do
 
-The game ships twelve text languages, and all twelve are written left to right. This release is
-about the **overlay** — the subtitle strip that draws over the HUD. It is independent of the
-language you pick in the menus: menus, items and dialogue boxes stay exactly as they are, and a
-right-to-left subtitle pack shows only in the voice overlay.
+The game ships twelve text languages, and all twelve are written left to right. This release is about the **overlay** — the subtitle strip that draws over the HUD. It is independent of the language you pick in the menus: menus, items and dialogue boxes stay exactly as they are, and a right-to-left subtitle pack shows only in the voice overlay.
 
-That is the whole point of the overlay existing as a separate layer, and it is the only way a
-right-to-left script can appear on screen here at all.
+That is the whole point of the overlay existing as a separate layer, and it is the only way a right-to-left script can appear on screen here at all.
 
 ## Thanks to the people building packs
 
-None of this would have surfaced without them. A right-to-left pack in particular is a hard test:
-it breaks every assumption the overlay was written on, and it breaks them quietly — nothing
-crashes, the text just reads wrong. Thank you for building those, and for writing up what you saw
-instead of quietly working around it.
+None of this would have surfaced without them. A right-to-left pack in particular is a hard test: it breaks every assumption the overlay was written on, and it breaks them quietly — nothing crashes, the text just reads wrong. Thank you for building those, and for writing up what you saw instead of quietly working around it.
 
 ## Install / upgrade
 
-- **From `v0.3.0`–`v0.3.2` (recommended)**: **About → Check for updates → Install update**. The updater
-  downloads the package, checks it against the SHA-256 GitHub publishes for the asset, and moves the
-  new files in — the launcher executable included, which it renames aside and replaces. Restart the
-  launcher when it says so. Unzipping the package over the old folder does the same thing by hand.
-- **Fresh install**: unpack `XC2-package-dist-0.3.3.zip` into a new empty folder, open
-  `xc2-launcher.exe`, point it at your own 3.0.1 dump, and press **Set up**. The first start can show
-  a black window for 20–30 s while the driver compiles pipelines; that is normal.
-- **From `v0.2.x`**: a fresh install is still the sane path. Use **Play → Import save** to carry your
-  progress over.
+- **From `v0.3.0`–`v0.3.2` (recommended)**: **About → Check for updates → Install update**. The updater downloads the package, checks it against the SHA-256 GitHub publishes for the asset, and moves the new files in — the launcher executable included, which it renames aside and replaces. Restart the launcher when it says so. Unzipping the package over the old folder does the same thing by hand.
+- **Fresh install**: unpack `XC2-package-dist-0.3.3.zip` into a new empty folder, open `xc2-launcher.exe`, point it at your own 3.0.1 dump, and press **Set up**. The first start can show a black window for 20–30 s while the driver compiles pipelines; that is normal.
+- **From `v0.2.x`**: a fresh install is still the sane path. Use **Play → Import save** to carry your progress over.
 
 ## Known issues
 
