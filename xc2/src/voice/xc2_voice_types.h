@@ -191,13 +191,29 @@ inline bool is_rtl_codepoint(uint32_t cp) {
         || (cp >= 0xFE70u && cp <= 0xFEFFu);     // Arabic presentation forms B
 }
 
-// The paragraph direction is the direction of its first non-space codepoint.
+// Strong left-to-right letters: enough to stop the direction probe.
+inline bool is_strong_ltr_codepoint(uint32_t cp) {
+    return (cp >= 0x41u && cp <= 0x5Au)       // A-Z
+        || (cp >= 0x61u && cp <= 0x7Au)       // a-z
+        || (cp >= 0x00C0u && cp <= 0x02AFu)   // Latin supplement .. IPA
+        || (cp >= 0x0370u && cp <= 0x058Fu)   // Greek, Cyrillic, Armenian
+        || (cp >= 0x0900u && cp <= 0x1FFFu)   // Indic .. Greek Extended
+        || (cp >= 0x2E80u && cp <= 0x9FFFu)   // CJK radicals .. ideographs
+        || (cp >= 0xAC00u && cp <= 0xD7A3u)   // Hangul syllables
+        || (cp >= 0xF900u && cp <= 0xFAFFu)   // CJK compatibility ideographs
+        || (cp >= 0xFF21u && cp <= 0xFF5Au);  // Fullwidth Latin
+}
+
+// The paragraph direction is the direction of its first STRONG codepoint. Punctuation, digits and
+// whitespace carry no direction and have to be skipped: a right-to-left line stored in visual order
+// usually BEGINS with its sentence-final punctuation ("." or "!"), and reading the first codepoint
+// literally classified exactly those lines as left-to-right.
 inline bool is_rtl_text(const std::string& s) {
     for (size_t i = 0; i < s.size();) {
         uint32_t cp = 0;
         i += utf8_decode(s, i, cp);
-        if (cp == 0x20u || cp == 0x00A0u) continue;
-        return is_rtl_codepoint(cp);
+        if (is_rtl_codepoint(cp)) return true;
+        if (is_strong_ltr_codepoint(cp)) return false;
     }
     return false;
 }
