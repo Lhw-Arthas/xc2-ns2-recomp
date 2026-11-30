@@ -864,6 +864,8 @@ class PayloadVersionTests(unittest.TestCase):
         self.assertIsNone(json.loads(proc.stdout)["version"])
 
 
+@unittest.skipUnless(sys.platform == "win32",
+                     "junctions are an NTFS feature: mklink /J and 'cmd' do not exist on the Linux runner")
 class MovedInstallTest(unittest.TestCase):
     """Issue #95: renaming the install folder left the exefs/romfs junctions pointing at the old absolute path.
 
