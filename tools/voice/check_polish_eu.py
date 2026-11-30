@@ -42,6 +42,11 @@ FORBIDDEN = {
 SIMP_ONLY = "\u5723\u83b1\u5f02\u6218\u8bfa\u53d1\u89c1\u95e8\u95ee\u8bf4\u8fc7\u8fd9\u65f6\u4e2a\u6765\u5bf9\u5f00\u5173\u65e0\u4e66\u8f66\u8f6e\u9a6c\u9e1f\u9c7c\u9f99\u4e1c\u957f\u98ce\u98de\u70b9\u70ed\u6c14\u5e08\u7231\u8bed\u8c01\u8bf7\u8ba9\u8ba4\u8bc6\u8bfb\u542c\u95fb\u5199\u8bdd\u6743\u5934\u9898\u7c7b\u8fb9\u8fd8\u8fdb\u8fdc\u8fd0\u8fde\u9009\u9002"
 
 
+# Traditional-only counterparts of the list above; used to catch a script mix-up
+# in a simplified pack (the reverse direction of the SIMP_ONLY check).
+TRAD_ONLY = "\u8056\u840a\u7570\u6230\u8afe\u8c9d\u767c\u898b\u9580\u554f\u8aaa\u904e\u9019\u6642\u500b\u4f86\u5c0d\u958b\u95dc\u7121\u66f8\u8eca\u8f2a\u99ac\u9ce5\u9b5a\u9f8d\u6771\u9577\u89ba\u98a8\u98db\u9ede\u71b1\u6c23\u5e2b\u611b\u8a9e\u8ab0\u8acb\u8b93\u8a8d\u8b58\u8b80\u807d\u805e\u5beb\u8a71\u6b0a\u982d\u984c\u985e\u908a\u9084\u9032\u9060\u904b\u9023\u9078\u9069"
+
+
 def units(text):
     """Display width in half-width units: CJK / full-width cost 2, everything else 1."""
     n = 0
@@ -124,9 +129,13 @@ def main():
                 if re.search(pat, text):
                     hard.append((i, ev, "forbidden term %s -> use %s" % (pat, good)))
             if args.lang == "zh_hans":
+                bad = [c for c in text if c in TRAD_ONLY]
+                if bad:
+                    hard.append((i, ev, "traditional chars in a simplified pack: %s" % "".join(sorted(set(bad)))))
+            elif args.lang == "zh_hant":
                 bad = [c for c in text if c in SIMP_ONLY]
                 if bad:
-                    hard.append((i, ev, "simplified expected, got %s" % "".join(sorted(set(bad)))))
+                    hard.append((i, ev, "simplified chars in a traditional pack: %s" % "".join(sorted(set(bad)))))
             ja = b.get("ja", "")
             if ja.count("!") + ja.count("\uff01") != text.count("!") + text.count("\uff01"):
                 warn.append((i, ev, "exclamation count differs"))
