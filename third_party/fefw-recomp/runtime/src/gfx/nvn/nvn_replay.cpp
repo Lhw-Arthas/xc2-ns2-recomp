@@ -2860,9 +2860,8 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                     const int slot = b.nvn.index >= 0 ? b.nvn.index : storage_slot_for(d.nvn_stage, b.nvn.c0_offset);   // NVN2 compute: index from the c[0] table
                     if (slot >= 0 && slot < 16 && S.ssbo[d.nvn_stage][slot].addr) {
                         const GState::Bind& bind = S.ssbo[d.nvn_stage][slot];
-                        BufRef br = resolve_buffer(bind.addr, bind.size);
-                        bi = {br.buffer, br.offset, std::min<VkDeviceSize>(bind.size ? bind.size : br.avail, br.avail)};
-                        if (br.ok && mirror_capture_on()) {   // [nvn] mirror_capture: reads and writes go through the pool's copy
+                        BufRef br;
+                        if (mirror_capture_on()) {   // [nvn] mirror_capture: reads and writes go through the pool's copy
                             static const bool ro_cap = nxrt::config_get_bool("nvn", "gfx_ssbo_readonly", true);
                             // [nvn] mirror_gfx_storage_writeback (default on; XC2 NS2 turns it off, xc2_boot.cpp): off keeps what a graphics
                             // stage writes into storage in the copy - not written back to the pool, and the CPU's pages there are not left out
@@ -2876,13 +2875,15 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                             const bool gpu_written = !(ro_cap && d.nvn_stage != kCompute && !b.written);
                             const bool wr = gpu_written && (gfx_wb || d.nvn_stage == kCompute);
                             const bool gfx_no_wb = gpu_written && !wr;
-                            const BufRef cr = mirror_capture_bind(bind.addr, bi.range, wr, gfx_no_wb);
-                            if (cr.ok && cr.buffer != br.buffer) {
-                                bi.buffer = cr.buffer;
-                                bi.offset = cr.offset;
+                            br = mirror_capture_bind(bind.addr, bind.size, wr, gfx_no_wb);
+                            if (br.ok && br.snapped) {
+                                bi = {br.buffer, br.offset, std::min<VkDeviceSize>(bind.size ? bind.size : br.avail, br.avail)};
                                 break;
                             }
+                        } else {
+                            br = resolve_buffer(bind.addr, bind.size);
                         }
+                        bi = {br.buffer, br.offset, std::min<VkDeviceSize>(bind.size ? bind.size : br.avail, br.avail)};
                         if (!g_shadowing && br.ok && out_lazy() && out_overlaps(bind.addr, bi.range)) {   // a draw over a held compute result: the copy
                             const BufRef hb = held_or_pool(bind.addr, bi.range, kOutStorageXfb, false);
                             if (hb.buffer != br.buffer) {
