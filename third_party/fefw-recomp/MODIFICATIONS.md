@@ -350,3 +350,6 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
 
 - **2026-11-30 (one spare swapchain image; issue #128):**
   - `runtime/src/gfx/vk_renderer.cpp`: ask for one image more than the surface's minimum (and honour a new `[gfx] swapchain_images`), so a composited borderless window cannot block the render thread inside the driver. With exactly `minImageCount` and `frames_in_flight` 1, the desktop compositor holding a buffer left `vkQueueSubmit2` waiting in `nvoglv64.dll`/`win32u.dll` until the freeze watchdog fired (1440p borderless on an RTX 4070 Ti; 1080p squeaked past it). `[gfx] swapchain_images = 2` restores the old behaviour.
+
+- **2026-11-30 (voice subtitle packs: any language code):**
+  - `runtime/docs/CONFIG.md`: regenerated from `config/keys.tsv`. The `[xc2] voice_lang` row now says the value is used verbatim as `<code>.json`, so `fr`, `de`, `ko`, `ar` or a custom tag all load, and that only `en`, `ja` and the `zh` codes change the overlay's own label language.
