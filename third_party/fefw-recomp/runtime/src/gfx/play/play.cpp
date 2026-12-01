@@ -1609,6 +1609,9 @@ bool start(const StartOptions& opt) {
     // the frame boundary, then the game's input, camera, lock-on and menu hooks (hooks of one address run in registration order)
     if (gp && gp->frame_update) st.hook_update = hook_add_entry(st.base + gp->frame_update, &update_hook);
     else NXLOG_W(kTag, "the game (%s) names no frame update: play mode is not pumped", game::info().id);
+    // The effective pacing, now that it is known: the limiter only reaches the frame boundary through that hook, so a game without one
+    // is paced inside the present call no matter what the latency settings ask for (#129/#125).
+    NXLOG_I(kTag, "frame pacing: %s", st.hook_update ? "limiter at the frame boundary" : "limiter in the present call (no frame update to hook)");
     if (gp && gp->install) gp->install(st.base, &g_game_host, st.settings);
     nxrt::cheats::init_from_config(st.base);
     st.started = true;
