@@ -127,6 +127,10 @@ if ($Mode -eq 'package') {
     Need 'PAYLOAD-VERSION'
     $pv = (Get-Content -LiteralPath (Join-Path $Path 'PAYLOAD-VERSION') -Raw).Trim()
     if ($pv) { Ok ('payload version ' + $pv) } else { Fail 'PAYLOAD-VERSION is empty' }
+    # The demangler the setup runs over the lift's dynsym. Optional on purpose: without it the sidecar keeps mangled
+    # names, which is still readable enough to search, so a package without it is not broken.
+    if (Test-Path -LiteralPath (Join-Path $Path (P 'tools\cxxfilt\llvm-cxxfilt.exe'))) { Ok 'tools\cxxfilt\llvm-cxxfilt.exe' }
+    else { Write-Host '  note  no tools\cxxfilt\llvm-cxxfilt.exe: the setup will write mangled guest names' }
 } elseif (Test-Path -LiteralPath (Join-Path $Path (P 'runtime\avcodec-63.dll'))) {
     # An install made from a package that carries them must have them beside the exe: that is where Windows looks,
     # and an in-place upgrade used to leave them behind (0xC0000135, issue #2).
@@ -192,6 +196,10 @@ if ($Mode -eq 'package') {
 } else {
     Need 'xc2_boot.exe'
     if (Test-Path -LiteralPath (Join-Path $Path 'xc2_boot.exe')) { Check-ReleaseSplit 'xc2_boot.exe' }
+    # Written by the setup from the player's own lift (the names are the game's, so they are never shipped). Without it a
+    # dump shows f_<VA> for every lifted frame; an install that predates it is old, not broken, hence a note.
+    if (Test-Path -LiteralPath (Join-Path $Path 'xc2_boot.names')) { Ok 'xc2_boot.names' }
+    else { Write-Host '  note  no xc2_boot.names: a dump will show f_<VA> for every lifted frame' }
     Need 'setup_state.tsv'
     Need 'nxrt.ini'
     # The payload lives in exactly one place. Half a migration is worse than none: the launcher would load tools from

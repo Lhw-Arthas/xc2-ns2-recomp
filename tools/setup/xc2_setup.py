@@ -1461,6 +1461,83 @@ def check_package_manifest(repo, install, cpu_var=None, seed_legacy=False, packa
     }
 
 
+
+# The lift writes the game's dynsym table into each module_<module>.cpp as C++ entries:
+#   { "_ZN5movie12MediaDecoder4StopEv", 0x760001be70ULL, 0 },
+# 0x0 means "imported, defined elsewhere" and is skipped. Same source and same format tools/build/guest-symbols.ps1 reads
+# on a checkout; a package has no PowerShell, so the engine writes the sidecar itself.
+GUEST_ENTRY_RE = re.compile(r'^\s*\{\s*"((?:[^"\\]|\\.)*)",\s*0x([0-9a-fA-F]+)ULL,\s*(\d+)\s*\},?\s*$')
+
+
+def write_guest_names(r, repo, install, lift):
+    """Write <install>/xc2_boot.names: the lift's dynsym tables, one "0x<guest VA> TAB <module> TAB <name>" line per
+    exported symbol, ascending by address (the runtime binary-searches it, runtime/src/diag/symbols.cpp).
+
+    A thread dump then reads "subsdk0!movie::MediaDecoder::Stop" instead of "f_760001be70". These names are the game's
+    own, which is why the file is generated here, from the player's dump, and never shipped in a package.
+    """
+    entries = []
+    seen = set()
+    for m in MODULES:
+        src = lift / m / ("module_%s.cpp" % m)
+        if not src.is_file():
+            continue
+        n = 0
+        with open(src, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                mt = GUEST_ENTRY_RE.match(line)
+                if not mt:
+                    continue
+                addr = int(mt.group(2), 16)
+                name = mt.group(1)
+                if addr == 0 or not name:
+                    continue
+                key = (addr, name)
+                if key in seen:
+                    continue
+                seen.add(key)
+                entries.append((addr, m, name))
+                n += 1
+        if n:
+            r.log("  guest names %-8s %d" % (m, n))
+    if not entries:
+        r.log("  guest names: no dynsym entries under %s (a dump will show f_<VA>)" % lift)
+        return 0
+    entries.sort()
+    # Demangle in one batch, exactly as tools/build/guest-symbols.ps1 does on a checkout: llvm-cxxfilt --no-params keeps
+    # "movie::MediaDecoder::Stop" and drops the parameter list, which is what a dump line has room for. Without the tool
+    # the names stay mangled - still searchable, still better than f_<VA>.
+    shown = {}
+    mangled = sorted({name for _, _, name in entries if name.startswith("_Z")})
+    cxxfilt = repo / "tools" / "cxxfilt" / "llvm-cxxfilt.exe"
+    if mangled and cxxfilt.is_file():
+        try:
+            proc = subprocess.run([str(cxxfilt), "--no-params"], input="\n".join(mangled), capture_output=True,
+                                  text=True, timeout=300)
+            lines = proc.stdout.splitlines()
+            if proc.returncode == 0 and len(lines) == len(mangled):
+                shown = dict(zip(mangled, (x.strip() for x in lines)))
+            else:
+                r.log("  guest names: llvm-cxxfilt answered %d lines for %d names; keeping mangled"
+                      % (len(lines), len(mangled)))
+        except (OSError, subprocess.SubprocessError) as e:
+            r.log("  guest names: llvm-cxxfilt failed (%s); keeping mangled" % e)
+    elif mangled:
+        r.log("  guest names: no tools/cxxfilt/llvm-cxxfilt.exe; keeping mangled names")
+    if r.dry:
+        return len(entries)
+    dest = install / "xc2_boot.names"
+    tmp = install / "xc2_boot.names.tmp"
+    with open(tmp, "w", encoding="ascii", errors="replace", newline="\n") as fh:
+        for addr, m, name in entries:
+            text = shown.get(name, name)
+            text = text.replace("\t", " ").replace("\r", " ").replace("\n", " ")
+            fh.write("0x%016x\t%s\t%s\n" % (addr, m, text))
+    os.replace(tmp, dest)
+    r.log("  guest names: %d in %s" % (len(entries), dest.name))
+    return len(entries)
+
+
 def step_lift_package(r, repo, install, py, jobs):
     started = r.step("lift")
     exefs_dir = prepare_patched_exefs(r, repo, install)
@@ -1478,6 +1555,7 @@ def step_lift_package(r, repo, install, py, jobs):
         r.log("  manifest: seeded lift from existing build/lift (legacy install)")
         manifest["lift"] = want_lift
         save_install_manifest(install, manifest, dry=r.dry)
+        write_guest_names(r, repo, install, lift)
         return r.end_step("lift", started, True, "the lifted code is already there")
     if isinstance(prev_lift, dict) and prev_lift != want_lift:
         tool_changed = prev_lift.get("tool") != want_lift.get("tool")
@@ -1542,6 +1620,7 @@ def step_lift_package(r, repo, install, py, jobs):
                 return r.end_step("lift", started, False, "the lifter failed")
     manifest["lift"] = want_lift
     save_install_manifest(install, manifest, dry=r.dry)
+    write_guest_names(r, repo, install, lift)
     return r.end_step("lift", started, True)
 
 
