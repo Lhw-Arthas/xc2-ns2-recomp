@@ -79,7 +79,7 @@ function Check-ReleaseSplit([string]$rel) {
     if ($dlls -contains 'xc2_rt.dll') { Ok ($rel + ' imports xc2_rt.dll (release split)') }
     else {
         $saw = if ($dlls.Count) { '; it imports: ' + ($dlls -join ', ') } else { '; it imports no DLLs at all' }
-        Fail ($rel + ' does not import xc2_rt.dll, so this is a monolithic development build (build-boot.ps1), not a release binary' + $saw)
+        Fail ($rel + ' does not import xc2_rt.dll, so this is a census or diagnostic build (build-boot.ps1), not a release binary' + $saw)
     }
 }
 

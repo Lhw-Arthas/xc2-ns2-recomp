@@ -9,7 +9,7 @@ Steps, each skipped when its artifact is already there:
     sources  nxrecomp tarball (deps.lock.json) + fetch_third_party.ps1
     runtime  the two cmake configures and builds (BUILD.md 4.1)
     lift     the seven modules to .lib (the repo's tools/build/build.ps1 does the same)
-    link     the boot exe (repo: tools/build/build-boot.ps1)
+    link     the release split (repo: tools/build/build-release.ps1)
     ingest   a .nup, or a folder that already holds the modules
     done     setup_state.tsv, exefs/ and romfs/ under --install
 
@@ -476,9 +476,15 @@ def step_lift(r, repo, install, jobs=0):
     started = r.step("lift")
     exefs_dir = prepare_patched_exefs(r, repo, install)
     lib = repo / "xc2" / "build" / "301" / "lib"
-    if all((lib / (m + ".lib")).is_file() for m in MODULES):
-        return r.end_step("lift", started, True, "the libraries are already there")
-    argv = pwsh(repo / "tools" / "build" / "build.ps1", "-Exefs", exefs_dir, "-Run:$false",
+    # The lift, not the libraries: the link below compiles the lifted C++ itself, so -LiftOnly never produces the .lib
+    # files this used to look for (and looking for them would re-run the lift on every setup).
+    lift = repo / "xc2" / "build" / "301" / "lift"
+    if all((lift / m / ("module_%s.cpp" % m)).is_file() for m in MODULES):
+        return r.end_step("lift", started, True, "the lifted code is already there")
+    # -LiftOnly: the link below builds the release split with Zig, which compiles the lift itself. The clang-cl objects
+    # this script would produce are not used by it (and the stub link at its end fails by design), so the lift is all a
+    # checkout needs from here.
+    argv = pwsh(repo / "tools" / "build" / "build.ps1", "-Exefs", exefs_dir, "-Run:$false", "-LiftOnly",
                 "-Modules", ",".join(MODULES), "-LiftDir", repo / "xc2" / "build" / "301" / "lift",
                 "-ObjDir", repo / "xc2" / "build" / "301" / "obj", "-LibDir", lib)
     if jobs > 0:
@@ -488,28 +494,27 @@ def step_lift(r, repo, install, jobs=0):
         r.log("  jobs: %d" % jobs)
         argv += ["-Jobs", str(jobs)]
     rc = r.run(argv, cwd=repo, on_line=build_progress(r, "lift"))
-    return r.end_step("lift", started, rc == 0, "" if rc == 0 else "build.ps1 failed (its stub link is expected to fail)")
+    return r.end_step("lift", started, rc == 0, "" if rc == 0 else "build.ps1 failed")
 
 
 def step_link(r, repo, install):
+    """Link the release split: xc2_rt.dll plus the Zig-linked xc2_boot.exe.
+
+    The details live in tools/build/build-release.ps1 - the DLL, the Zig link, the linker map, the guest names and the
+    FFmpeg libraries beside the exe - so a checkout install and a package install are the same program. That is the
+    point: the checkout used to link a monolithic exe no player ever ran, and a runtime bug that only existed on one
+    side of that split cost a night (HANDOVER 131, section 539).
+    """
     started = r.step("link")
-    exe = repo / "xc2" / "build" / "301" / "boot" / "xc2_boot.exe"
-    lib = repo / "xc2" / "build" / "301" / "lib"
-    # The exe is the lifted game code linked against the runtime headers, so it is stale as soon as one of those
-    # libraries is newer. Checking only that the file exists kept an old exe across a runtime change, and the mixed
-    # pair showed up as rendering faults that a fresh build fixed (a comment on the 0.2.1 video).
-    newest_lib = max((p.stat().st_mtime for p in lib.glob("*.lib")), default=0.0)
-    if exe.is_file() and exe.stat().st_mtime >= newest_lib:
-        return r.end_step("link", started, True, "the boot exe is already there")
-    patched = install / "build" / "exefs-patched"
-    exefs_dir = patched if (patched / "m3_state.json").is_file() and (patched / "main").is_file() else install / "exefs"
-    rc = r.run(pwsh(repo / "tools" / "build" / "build-boot.ps1", "-Exefs", exefs_dir,
-                    "-OutDir", repo / "xc2" / "build" / "301" / "boot", "-LibDir", repo / "xc2" / "build" / "301" / "lib",
-                    "-MainLib", repo / "xc2" / "build" / "301" / "lib" / "main.lib", "-Defines", "XC2_MODULES_7"), cwd=repo,
-                on_line=build_progress(r, "link"))
+    argv = pwsh(repo / "tools" / "build" / "build-release.ps1", "-SkipHarness", "-SkipPython")
+    rc = r.run(argv, cwd=repo, on_line=build_progress(r, "link"))
     if rc == 0:
         finalize_m3_state(r, install)
-    return r.end_step("link", started, rc == 0, "" if rc == 0 else "build-boot.ps1 failed")
+    # The build script's own error is in setup.log (its output is streamed there, and only ninja progress reaches the
+    # console), so name the two prerequisites a source user is most likely missing instead of one bare word.
+    note = "" if rc == 0 else ("build-release.ps1 failed - it needs zig on PATH or in %XC2_ZIG%, and VCPKG_ROOT "
+                               "with libvpx + libvorbis; the error itself is in setup.log")
+    return r.end_step("link", started, rc == 0, note)
 
 
 # ---- package mode ---------------------------------------------------------------------------------------------
