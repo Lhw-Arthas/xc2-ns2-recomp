@@ -98,3 +98,47 @@ jobs:
             echo "game files under xc2/game:"; echo "$bad"; exit 1
           fi
           echo "ok: no game files"
+
+  # Compiles the C++ half - the runtime and its test executable - with no game data: the tree-hygiene job above cannot see
+  # whether a pull request breaks the code that actually runs the game. Not a required check: it runs on pushes to main and
+  # on demand, never on pull requests, so a red X here cannot block a contribution. It is one job in one file: deleting the
+  # job (or reverting the commit that added it) is the whole rollback.
+  cpp-build:
+    if: github.event_name != 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # Vulkan headers and volk are fetched by cmake itself (cmake/gfx_deps.cmake), so no Vulkan SDK is needed here. The
+      # only external dependency is the vcpkg triplet the media layer links against: libvpx and libvorbis (which pulls ogg).
+      - name: Cache the vcpkg ports
+        uses: actions/cache@v4
+        with:
+          path: C:\vcpkg\installed
+          key: vcpkg-x64-windows-static-vpx-vorbis-v1
+
+      - name: Install the vcpkg ports
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install libvpx:x64-windows-static libvorbis:x64-windows-static --clean-after-build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          # The runtime tree is its own cmake project (NXRT_TEST_GAME = fefw is a test module, not a game), and media_deps.cmake
+          # looks in C:/vcpkg/installed/x64-windows-static by default, which is where the step above put the ports.
+          cmake -S third_party/fefw-recomp/runtime -B build/ci -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl `
+            -DNXRT_BUILD_TESTS=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build the runtime and its tests
+        shell: pwsh
+        run: |
+          cmake --build build/ci --target nxrt_tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
