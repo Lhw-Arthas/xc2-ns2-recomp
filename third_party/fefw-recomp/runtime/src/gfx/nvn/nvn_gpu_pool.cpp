@@ -100,11 +100,13 @@ uint64_t granule_bytes() {
 // in chunks of that many MiB plus a quarter of it overlapping the next chunk, each on the render thread the first time a draw, copy or texture
 // touches it. vkAllocateMemory of an import pins every page of it (about a quarter of a millisecond per MiB) and a vkQueueSubmit2 running beside
 // it waits: Pokopia's 3500 MiB graphics heap took ~0.9 s as one import, while draws read only a few MiB of it.
-// [nvn] pool_chunk_unviewed (default auto -> on for NVIDIA, and on for all vendors when mirror_capture is active): pools imported at
-// their own address (not in the heap's primary view: XC2 NS2's MapPhysicalMemory pools of 500 MiB - 2.5 GiB) are imported in chunks too.
-// Without mirror_capture, overlapping chunks import the same host pages twice, which AMD's driver refused (VK_ERROR_INVALID_EXTERNAL_HANDLE
-// on RX 9060 XT with [memory] heap_section = 0). Under mirror_capture_on(), unviewed chunks stay strictly disjoint (0 overlap), letting
-// AMD lazily import only touched 32 MiB slices instead of pinning ~5.6 GiB of whole VAMM pools into WDDM Shared GPU Memory (fixes #162/#163).
+// [nvn] pool_chunk_unviewed (default auto -> on for NVIDIA only): pools imported at their own address (not in the heap's primary
+// view: XC2 NS2's MapPhysicalMemory pools of 500 MiB - 2.5 GiB) are imported in chunks too. Overlapping chunks import the same host
+// pages twice, which AMD's driver refused (VK_ERROR_INVALID_EXTERNAL_HANDLE on RX 9060 XT with [memory] heap_section = 0); under
+// mirror_capture_on() unviewed chunks stay strictly disjoint (0 overlap), which lets an AMD card lazily import only the touched
+// 32 MiB slices instead of pinning ~5.6 GiB of whole VAMM pools (fixes #162/#163). That AMD default was tried on 2026-12-01 and
+// reverted the same day: with the lazy slices the 4K DLC film flickered, while NXRT_NVN_POOL_CHUNK_UNVIEWED=0 on the same build
+// played it cleanly. An AMD player who needs #162/#163 sets [nvn] pool_chunk_unviewed = true.
 bool chunk_unviewed() {
     static const bool on = [] {
         if (nxrt::config_has("nvn", "pool_chunk_unviewed"))

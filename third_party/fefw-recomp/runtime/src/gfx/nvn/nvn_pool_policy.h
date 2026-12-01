@@ -11,9 +11,12 @@ namespace nxrt::nvn::be::gpu {
 constexpr uint32_t kVendorNvidia = 0x10DE;
 
 // Auto decision for unviewed (VAMM / MapPhysicalMemory) chunking when [nvn] pool_chunk_unviewed is unset.
-// Under mirror_capture, unviewed chunks have zero overlap, so every vendor safely imports touched slices lazily.
-inline bool pool_chunk_unviewed_auto(uint32_t vendor_id, bool mirror_capture) {
-    return vendor_id == kVendorNvidia || mirror_capture;
+// NVIDIA only. Turning it on for every vendor under mirror_capture (2026-12-01) did fix the AMD import of #162/#163 but broke
+// XC2's DLC film: the picture flickered, and the same build with NXRT_NVN_POOL_CHUNK_UNVIEWED=0 played it cleanly (A/B on the
+// 4K AV1 film, 2026-12-01). The disjoint layout, the span overlap guard and the deferred-destroy retry all stay in place for an
+// explicit [nvn] pool_chunk_unviewed = true; only the default goes back to what the film was verified on.
+inline bool pool_chunk_unviewed_auto(uint32_t vendor_id, bool /*mirror_capture*/) {
+    return vendor_id == kVendorNvidia;
 }
 
 // True when a non-NVIDIA disjoint unviewed span [s0, s1) would overlap at least one already-imported chunk.

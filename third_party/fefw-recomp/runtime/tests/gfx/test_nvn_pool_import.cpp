@@ -100,15 +100,17 @@ void free_page_aligned(void* p) {
 
 }  // namespace
 
-NXTEST(chunk_unviewed_auto_enables_amd_under_mirror_capture) {
+NXTEST(chunk_unviewed_auto_is_nvidia_only) {
     // NVIDIA always allows unviewed chunking (even without mirror_capture).
     CHECK(gpu::pool_chunk_unviewed_auto(0x10DE, false));
     CHECK(gpu::pool_chunk_unviewed_auto(0x10DE, true));
-    // Non-NVIDIA (AMD 0x1002, Intel 0x8086) chunk unviewed VAMM pools when mirror_capture keeps slices disjoint.
+    // Non-NVIDIA (AMD 0x1002, Intel 0x8086) import unviewed VAMM pools whole by default: the disjoint lazy slices flickered the
+    // 4K DLC film on an RX 6800 XT on 2026-12-01, and NXRT_NVN_POOL_CHUNK_UNVIEWED=0 on the same build played it cleanly.
+    // mirror_capture no longer changes the default; an explicit [nvn] pool_chunk_unviewed = true still does.
     CHECK(!gpu::pool_chunk_unviewed_auto(0x1002, false));
-    CHECK(gpu::pool_chunk_unviewed_auto(0x1002, true));
+    CHECK(!gpu::pool_chunk_unviewed_auto(0x1002, true));
     CHECK(!gpu::pool_chunk_unviewed_auto(0x8086, false));
-    CHECK(gpu::pool_chunk_unviewed_auto(0x8086, true));
+    CHECK(!gpu::pool_chunk_unviewed_auto(0x8086, true));
 }
 
 NXTEST(span_overlap_guard_blocks_amd_when_chunk_imported) {

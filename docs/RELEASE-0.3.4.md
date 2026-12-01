@@ -39,7 +39,7 @@ Many thanks to the contributors who submitted high-quality PRs for rendering sta
 
 ## Display, GPU stability & runtime
 
-- **AMD missing world textures & `amdvlk64.dll` crash fix** ([#162](https://github.com/weile10000/xc2-ns2-recomp/issues/162), [#163](https://github.com/weile10000/xc2-ns2-recomp/issues/163)): Enabled disjoint (`0`-overlap) 32 MiB on-demand VAMM chunk imports on AMD and other non-NVIDIA GPUs under `mirror_capture`, preventing ~5.6 GiB of upfront WDDM shared-memory pinning that caused `-1000072003` (`VK_ERROR_INVALID_EXTERNAL_HANDLE`) missing terrain/world textures and subsequent `ImGui` `-2` OOM crashes. Added render-thread deferred-destroy drain & retry on same-VA pool reuse, and raised ImGui's Vulkan descriptor pool size from 16 to 256.
+- **AMD missing world textures & `amdvlk64.dll` crash fix** ([#162](https://github.com/weile10000/xc2-ns2-recomp/issues/162), [#163](https://github.com/weile10000/xc2-ns2-recomp/issues/163)): Added disjoint (`0`-overlap) 32 MiB on-demand VAMM chunk imports, a render-thread deferred-destroy drain & retry on same-VA pool reuse, and a larger ImGui Vulkan descriptor pool (16 → 256), which together prevent the ~5.6 GiB of upfront WDDM shared-memory pinning behind `-1000072003` (`VK_ERROR_INVALID_EXTERNAL_HANDLE`), missing terrain/world textures and the `ImGui` `-2` OOM crash. **The on-demand import is NVIDIA-only by default in this build**: on an RX 6800 XT it made the 4K AV1 DLC film flicker, and the same build with `NXRT_NVN_POOL_CHUNK_UNVIEWED=0` played it cleanly, so AMD and other vendors import those pools whole unless asked (see Known issues).
 - **Adaptive ultrawide & 16:10 support**: Added 16:10, 21:9, 24:10, and 32:9 presets in both the F1 menu and launcher. 2D UI stays centered at 16:9, with clean pillarboxing/letterboxing during pre-rendered movies and loading screens.
 - **Frame pacing & hardware video decode fallback**: Enabled `[xc2] frame_boundary` pacing by default on retail 3.0.1; added a per-GPU hardware decode fallback ladder with a crash guard (`hwdec.guard`, [#142](https://github.com/weile10000/xc2-ns2-recomp/issues/142), [#152](https://github.com/weile10000/xc2-ns2-recomp/issues/152), [#160](https://github.com/weile10000/xc2-ns2-recomp/issues/160)); read `[nvn] gpl` before prewarm queueing ([#154](https://github.com/weile10000/xc2-ns2-recomp/issues/154)).
 - **Crash diagnostics & packaging**: Shipped the runtime linker map alongside `xc2_rt.dll` and generated guest symbol names from the local lift during setup for readable crash stacks.
@@ -56,7 +56,7 @@ Many thanks to the contributors who submitted high-quality PRs for rendering sta
 
 ## Known issues
 
-- **AMD VAMM pool & crash fix awaiting wider field verification** ([#162](https://github.com/weile10000/xc2-ns2-recomp/issues/162), [#163](https://github.com/weile10000/xc2-ns2-recomp/issues/163)) — covered by unit and headless Vulkan tests, awaiting confirmation across RX 6000 / RX 9000 setups. If you still encounter missing textures or crashes, please attach the latest `work/logs/play-*.log`.
+- **AMD on-demand VAMM chunking is opt-in** ([#162](https://github.com/weile10000/xc2-ns2-recomp/issues/162), [#163](https://github.com/weile10000/xc2-ns2-recomp/issues/163)) — the `-1000072003` fix is in this build and covered by unit and headless Vulkan tests, but the AMD path stays off by default until the DLC-film flicker is understood (NVIDIA enables it automatically). If you still see missing terrain/world textures or `ImGui` OOM crashes on AMD, set `[nvn] pool_chunk_unviewed = true` in `nxrt.ini` and attach the latest `work/logs/play-*.log`.
 - **NVIDIA DLSS black lines** ([#74](https://github.com/weile10000/xc2-ns2-recomp/issues/74)) — caused by NVIDIA App's DLSS model override; clear the override for this executable.
 - **90 / 120 fps is experimental** ([#85](https://github.com/weile10000/xc2-ns2-recomp/issues/85)) — 60 fps (with or without frame generation) remains the primary tested target.
 - **Supported platforms** — native **Windows 11 x64** is the primary target; **Windows 10 x64** and **Linux / SteamOS (Proton / Wine)** are best-effort.
@@ -113,7 +113,7 @@ Many thanks to the contributors who submitted high-quality PRs for rendering sta
 
 ## 显示、稳定性与运行时修复
 
-- **AMD 显卡纹理缺失与 `amdvlk64.dll` 闪退修复**（[#162](https://github.com/weile10000/xc2-ns2-recomp/issues/162)、[#163](https://github.com/weile10000/xc2-ns2-recomp/issues/163)）：在开启 `mirror_capture` 时为 AMD 等非 NVIDIA 显卡启用零重叠按需 32 MiB VAMM 分块导入，避免启动时一次性钉死约 5.6 GiB 共享主机显存而触发 `-1000072003`（`VK_ERROR_INVALID_EXTERNAL_HANDLE`）地形/场景纹理缺失，以及随后 `ImGui` 申请主机可见显存报 `-2` OOM 导致的 `amdvlk64.dll` 崩溃；同时加入同地址内存池复用时的延迟销毁排空与自动重试，并将 ImGui 描述符池扩容至 256。
+- **AMD 显卡纹理缺失与 `amdvlk64.dll` 闪退修复**（[#162](https://github.com/weile10000/xc2-ns2-recomp/issues/162)、[#163](https://github.com/weile10000/xc2-ns2-recomp/issues/163)）：加入零重叠按需 32 MiB VAMM 分块导入、同地址内存池复用时的延迟销毁排空与自动重试，并将 ImGui 描述符池扩容至 256，共同避免启动时一次性钉死约 5.6 GiB 共享主机显存而触发 `-1000072003`（`VK_ERROR_INVALID_EXTERNAL_HANDLE`）地形/场景纹理缺失，以及随后 `ImGui` 报 `-2` OOM 导致的 `amdvlk64.dll` 崩溃。**本版在 AMD 等非 NVIDIA 显卡上默认关闭按需分块导入**：在 RX 6800 XT 上开启时 4K AV1 DLC 影片会闪屏，而同一构建设置 `NXRT_NVN_POOL_CHUNK_UNVIEWED=0` 后播放正常，因此这些显卡改为整块导入（详见「已知问题」）。
 - **自适应超宽屏与 16:10 支持**：在 F1 菜单与启动器中新增 16:10、21:9、24:10、32:9 分辨率预设；2D UI 自动保持 16:9 居中，预渲染过场与加载画面自动补黑边。
 - **帧步调与视频硬件解码回退**：零售 3.0.1 默认开启帧边界步调（`[xc2] frame_boundary`）；为过场影片硬件解码新增按显卡分级的自动回退阶梯与崩溃守卫（`hwdec.guard`，[#142](https://github.com/weile10000/xc2-ns2-recomp/issues/142)、[#152](https://github.com/weile10000/xc2-ns2-recomp/issues/152)、[#160](https://github.com/weile10000/xc2-ns2-recomp/issues/160)）；提前读取 `[nvn] gpl` 避免预热日志误导（[#154](https://github.com/weile10000/xc2-ns2-recomp/issues/154)）。
 - **诊断与打包改进**：随包附带运行时符号表，安装阶段自动生成本地客户机符号名，崩溃报告堆栈更清晰易读。
@@ -130,7 +130,7 @@ Many thanks to the contributors who submitted high-quality PRs for rendering sta
 
 ## 已知问题
 
-- **AMD VAMM 内存池与闪退修复待更多机型复测**（[#162](https://github.com/weile10000/xc2-ns2-recomp/issues/162)、[#163](https://github.com/weile10000/xc2-ns2-recomp/issues/163)）——已通过单元测试与无头 Vulkan 回归测试，欢迎 RX 6000 / RX 9000 系列玩家更新后反馈；若仍有异常请附上最新 `work/logs/play-*.log`。
+- **AMD 按需 VAMM 分块改为可选开启**（[#162](https://github.com/weile10000/xc2-ns2-recomp/issues/162)、[#163](https://github.com/weile10000/xc2-ns2-recomp/issues/163)）——`-1000072003` 的修复已在本版中并通过单元测试与无头 Vulkan 回归，但 AMD 路径默认关闭，待 DLC 影片闪屏问题查清后再恢复；NVIDIA 仍自动开启。AMD 玩家若仍遇到地形/场景纹理缺失或 `ImGui` OOM 崩溃，可在 `nxrt.ini` 设置 `[nvn] pool_chunk_unviewed = true`，并附上最新 `work/logs/play-*.log`。
 - **NVIDIA DLSS 黑线**（[#74](https://github.com/weile10000/xc2-ns2-recomp/issues/74)）——由 NVIDIA App 的 DLSS 模型覆盖引起，请为本程序清除覆盖设置。
 - **90 / 120 fps 仍为实验性支持**（[#85](https://github.com/weile10000/xc2-ns2-recomp/issues/85)）——60 fps（含/不含帧生成）仍是主要测试与推荐档位。
 - **支持平台**——以原生 **Windows 11 x64** 为主要目标，**Windows 10 x64** 与 **Linux / SteamOS（Proton / Wine）** 为尽力支持。
