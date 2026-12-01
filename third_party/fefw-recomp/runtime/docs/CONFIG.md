@@ -383,6 +383,7 @@ Rules:
 | `xc2` | `voice_density` | `full` | `NXRT_XC2_VOICE_DENSITY` | `xc2/src/voice/xc2_voice_overlay.cpp` | Voice subtitle filtering density: `minimal` (story & banter P0 only), `balanced` (P0 + tactical callouts P1), or `full` (P0 + P1 + ambient combat P2, default). |
 | `xc2` | `voice_lang` | `zh_hans` | `NXRT_XC2_VOICE_LANG` | `xc2/src/voice/xc2_voice_overlay.cpp` | Language code for external voice subtitle packs, loaded from `voice_subtitles/<lang>.json`. The value is used verbatim as the file stem, so any code works (`fr`, `de`, `ko`, `ar`, a custom tag, ...); `zh_cn` and `zh_tw` are accepted as aliases for `zh_hans` and `zh_hant`. Only `en`, `ja` and the `zh` codes change the overlay's own label language - every other code uses the Latin labels. Default `zh_hans`. |
 | `xc2` | `voice_debug` | `false` | `NXRT_XC2_VOICE_DEBUG` | `xc2/src/voice/xc2_voice_overlay.cpp` | Log unmapped voice cue events (`[MissingCue]`) to aid building subtitle packs. |
+| `xc2` | `frame_boundary` | `false` | `NXRT_XC2_FRAME_BOUNDARY` | `xc2/src/xc2_boot.cpp` | Experimental: drive play-mode frame pacing and low-latency markers from retail 3.0.1 `ml::DevGraphNx::renderSyncSys` (`main+0xb8eaa0`) via `play::frame_boundary_tick()`. Default `false` keeps pacing in the present call. |
 | `nvn` | `auto_prepare` | `true` | `NXRT_NVN_AUTO_PREPARE` | `xc2/src/xc2_boot.cpp` | Automatically precompile paired `programs.bin` shader parts via `prepare_shaders` at launch when `prepare.state` is missing or stale for the active GPU/driver. |
 
 ### Audio notes

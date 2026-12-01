@@ -2022,6 +2022,22 @@ static void arm_period_probe(uint64_t main_base) {
     }).detach();
 }
 
+// [xc2] frame_boundary = 1 (default false): drive play-mode frame pacing and low-latency markers
+// from retail 3.0.1 ml::DevGraphNx::renderSyncSys (main+0xb8eaa0; 60 Hz, 1:1 with present).
+static void arm_frame_boundary(uint64_t main_base) {
+    if (!nxrt::config_get_bool("xc2", "frame_boundary", false)) return;
+    static std::atomic<bool> first{false};
+    const uint32_t h = nxrt::hook_add_entry(main_base + 0xb8eaa0, [](Ctx *c, uint64_t, void *) -> int {
+        if (!first.exchange(true, std::memory_order_relaxed)) {
+            NXLOG_I("xc2", "frame_boundary: first boundary tick at main+0xb8eaa0 (lr=0x%llx)",
+                    static_cast<unsigned long long>(c->x[30]));
+        }
+        nxrt::play::frame_boundary_tick();
+        return 0;
+    });
+    NXLOG_I("xc2", "frame_boundary = 1: armed at main+0xb8eaa0 (hook %u)", h);
+}
+
 // ---- graphics object scan (diagnostic, HANDOVER 57) ---------------------------------------------------------------------------
 // [xc2] obj_scan_at = N (seconds, 0 = off): N seconds after boot, follow [main+0x11c5888] (the object whose vtable slot +0x208 is the vsync
 // period virtual) and log the floats that are exactly 1.0 in its first 0x4000 bytes - NS1's "graphics step" is a pair of 1.0 floats
@@ -3170,6 +3186,7 @@ int main(int argc, char **argv) {
         po.renderer = gfx_renderer.get();
         po.window = !headless;
         po.overlay = !headless;
+        po.external_frame_boundary = nxrt::config_get_bool("xc2", "frame_boundary", false);
         nxrt::play::start(po);
         if (!headless) {
             xc2::nav::init(kMainBase);
@@ -3359,6 +3376,7 @@ int main(int argc, char **argv) {
     }
     arm_delta_scan(main_base);
     arm_period_probe(main_base);
+    arm_frame_boundary(main_base);
     arm_obj_scan(main_base);
     arm_ns1_probe(main_base);
     arm_ns2_mem_probe(main_base);

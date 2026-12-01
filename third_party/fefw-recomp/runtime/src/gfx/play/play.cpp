@@ -1608,10 +1608,13 @@ bool start(const StartOptions& opt) {
     }
     // the frame boundary, then the game's input, camera, lock-on and menu hooks (hooks of one address run in registration order)
     if (gp && gp->frame_update) st.hook_update = hook_add_entry(st.base + gp->frame_update, &update_hook);
-    else NXLOG_W(kTag, "the game (%s) names no frame update: play mode is not pumped", game::info().id);
+    else if (!opt.external_frame_boundary) NXLOG_W(kTag, "the game (%s) names no frame update: play mode is not pumped", game::info().id);
     // The effective pacing, now that it is known: the limiter only reaches the frame boundary through that hook, so a game without one
     // is paced inside the present call no matter what the latency settings ask for (#129/#125).
-    NXLOG_I(kTag, "frame pacing: %s", st.hook_update ? "limiter at the frame boundary" : "limiter in the present call (no frame update to hook)");
+    NXLOG_I(kTag, "frame pacing: %s",
+            st.hook_update ? "limiter at the frame boundary"
+                           : (opt.external_frame_boundary ? "limiter at the frame boundary (external hook)"
+                                                          : "limiter in the present call (no frame update to hook)"));
     if (gp && gp->install) gp->install(st.base, &g_game_host, st.settings);
     nxrt::cheats::init_from_config(st.base);
     st.started = true;
@@ -1739,6 +1742,22 @@ uint64_t note_external_pad(uint64_t buttons, int lx, int ly, int rx, int ry) {
     st.ext_pad_ry.store(ry, std::memory_order_relaxed);
     st.ext_pad_active.store(true, std::memory_order_release);
     return st.ext_menu_mask.load(std::memory_order_relaxed);
+}
+
+void frame_boundary_tick() {
+    G& st = g();
+    if (!st.started) return;
+    if (!extras::pace_boundary_due()) return;
+    extras::LowLatency* ll = extras::lowlat();
+    if (extras::pace_in_main()) {
+        if (ll) ll->wait_in_flight();
+        if (!(ll && ll->paces_frames())) { NXFT("limiter.main"); st.limiter.begin_frame_nohook(); }
+        extras::pace_boundary_done();
+    }
+    if (ll) {
+        ll->sim_begin();
+        ll->input_sample();
+    }
 }
 
 Stats stats() {
