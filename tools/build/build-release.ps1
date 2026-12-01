@@ -279,7 +279,17 @@ foreach ($names in @((Join-Path $root 'build\301\lib\guest-symbols.names'),
     }
 }
 Copy-Item -LiteralPath $dll -Destination $OutDir -Force
-Write-Host ("exe: {0:N1} MB + xc2_rt.dll + xc2_boot.names, linked in {1:N0} s -> {2}" -f ((Get-Item $exe).Length / 1MB), $t.Elapsed.TotalSeconds, $OutDir)
+# The DLL's map travels with the DLL: nearly every frame of a freeze dump is inside xc2_rt.dll, and this is the only table
+# that can name them (Zig writes no map for the exe, HANDOVER 541). Copied on every build because a map left behind by an
+# older link is worse than none - the runtime refuses one whose "Timestamp is" line is not the DLL's - and the copy that sat
+# in the output folder was five days older than the DLL beside it (measured 2026-12-01).
+$dllMap = Join-Path $DllBuildDir 'xc2_rt.map'
+if (Test-Path -LiteralPath $dllMap) {
+    Copy-Item -LiteralPath $dllMap -Destination (Join-Path $OutDir 'xc2_rt.map') -Force
+} else {
+    Write-Warning ("no {0}: a dump will show xc2_rt.dll+offset for every runtime frame" -f $dllMap)
+}
+Write-Host ("exe: {0:N1} MB + xc2_rt.dll + xc2_rt.map + xc2_boot.names, linked in {1:N0} s -> {2}" -f ((Get-Item $exe).Length / 1MB), $t.Elapsed.TotalSeconds, $OutDir)
 
 # build.json: the release exe is linked on the player's PC, so the manifest travels with it.
 $head = (git -C $repo rev-parse HEAD 2>$null)
