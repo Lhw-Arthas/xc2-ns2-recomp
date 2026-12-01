@@ -146,6 +146,22 @@ The stub link at the end of `build.ps1` always fails — that is expected, `buil
 Produces `xc2\build\301\boot\xc2_boot.exe`, which is what `tools\run\play-301.cmd` runs. Without the flags the
 script links the older four-module route into `xc2\build\boot\`.
 
+### 4.4 the release split (what a package ships)
+
+```powershell
+.\tools\build\build-release.ps1
+```
+
+Writes `xc2\build\release\`: `xc2_rt.dll` (the runtime), `xc2_rt.map` (its linker map - the only table that can name a
+frame inside the DLL in a crash report), `xc2_boot.exe` (a stub linked by the bundled Zig against the same lifted
+libraries), `xc2_boot.names`, and the five FFmpeg DLLs `xc2_rt.dll` imports at load time. This pair, not the monolithic
+exe above, is what `tools\build\make-package.ps1` ships and what `tools\setup\xc2_setup.py` builds for a player.
+
+`tools\run\play.ps1 -Profile release` runs it from the checkout, with the same paths as the dev profile. Check a change
+against this build as well as the monolithic one: they are structurally different (no `xc2_rt.dll` in the first, no
+linker map for the exe in the second), so a fault that shows in only one of them is a real finding rather than a build
+artefact.
+
 Two libraries come from outside the tree and are compiled into `nxrt`: **libvpx** (BSD-3, the host VP9/VP8
 decoders) and **libvorbis** + **ogg** (BSD-3, the film player's audio track). They are linked into this executable
 even though nothing in the boot stub mentions them. `runtime/cmake/media_deps.cmake` is the **one** place that
