@@ -301,7 +301,12 @@ PoolChunk* pool_chunk(PoolGpu* g, uint64_t k) {
     PoolChunk& c = g->chunks[static_cast<size_t>(k)];
     if (!c.tried) {
         const uint64_t off = k * g->stride;
-        import_range(g, c, off, std::min<uint64_t>(g->clen, g->size - off), "chunk", static_cast<size_t>(k), g->chunks.size());
+        const uint64_t len = std::min<uint64_t>(g->clen, g->size - off);
+        for (PoolChunk& s : g->spans) {
+            if (!s.failed && s.buffer && off >= s.off && off < s.off + s.size && len <= s.off + s.size - off)
+                return &s;
+        }
+        import_range(g, c, off, len, "chunk", static_cast<size_t>(k), g->chunks.size());
     }
     return c.failed || !c.buffer ? nullptr : &c;
 }
@@ -309,14 +314,22 @@ PoolChunk* pool_chunk(PoolGpu* g, uint64_t k) {
 // An import holding pool bytes [off, off + size) when no chunk does: an existing span, or a new one over the strides the range touches.
 PoolChunk* pool_span(PoolGpu* g, uint64_t off, uint64_t size) {
     for (PoolChunk& s : g->spans)
-        if (off >= s.off && off + size <= s.off + s.size) return s.failed || !s.buffer ? nullptr : &s;   // a failed span is not tried again
+        if (off >= s.off && off < s.off + s.size && size <= s.off + s.size - off) return s.failed || !s.buffer ? nullptr : &s;   // a failed span is not tried again
     const uint64_t s0 = off / g->stride * g->stride;
     const uint64_t s1 = std::min<uint64_t>((off + size + g->stride - 1) / g->stride * g->stride, g->size);
     const uint64_t maxb = device().limits_ext().max_buffer_size;
     if (s1 <= s0 || (maxb && s1 - s0 > maxb)) return nullptr;
-    // Disjoint unviewed chunks on non-NVIDIA GPUs must not overlap an already-imported chunk in host VA space (AMD returns -1000072003).
+    // Disjoint unviewed chunks on non-NVIDIA GPUs must not overlap an already-imported chunk or span in host VA space (AMD returns -1000072003).
     if (pool_span_overlaps_disjoint_chunk(g->viewed, g->clen, g->stride, device().properties().vendorID, s0, s1,
-                                          g->chunks.size(), [g](size_t k) { return g->chunks[k].mem != VK_NULL_HANDLE; })) {
+                                          g->chunks.size(), [g](size_t k) {
+                                              if (g->chunks[k].mem != VK_NULL_HANDLE) return true;
+                                              const uint64_t k0 = static_cast<uint64_t>(k) * g->stride;
+                                              const uint64_t k1 = k0 + g->stride;
+                                              for (const PoolChunk& s : g->spans) {
+                                                  if (s.mem != VK_NULL_HANDLE && s.off < k1 && s.off + s.size > k0) return true;
+                                              }
+                                              return false;
+                                          })) {
         return nullptr;
     }
     NXLOG_I(kTag, "pool %p: a range of %llu KiB at offset 0x%llx crosses a chunk boundary: span import of %llu MiB at offset 0x%llx",
@@ -459,10 +472,29 @@ BufRef resolve_in_pool(uint64_t gpu_address, uint64_t size, MemoryPool** pool_ou
     }
     const PoolChunk* c = nullptr;
     if (pg && !pg->failed && off < pg->size) {
-        c = pool_chunk(pg, off / pg->stride);
-        // a range longer than the overlap that runs past its chunk (and not past the pool): a span import holds all of it
-        if (c && size && off + size > c->off + c->size && off + size <= pg->size)
-            if (const PoolChunk* sp = pool_span(pg, off, size)) c = sp;
+        for (const PoolChunk& s : pg->spans) {
+            if (!s.failed && s.buffer && off >= s.off && off < s.off + s.size && size <= s.off + s.size - off) {
+                c = &s;
+                break;
+            }
+        }
+        if (!c && pool_range_crosses_chunk(off, size, pg->stride, pg->clen, pg->size)) {
+            // Try span import before importing the starting chunk so untouched disjoint chunks can form one span.
+            c = pool_span(pg, off, size);
+            if (!c) {
+                c = pool_chunk(pg, off / pg->stride);
+                if (c && size > c->off + c->size - off) {
+                    static std::atomic<uint32_t> trunc_logs{0};
+                    if (trunc_logs.fetch_add(1, std::memory_order_relaxed) < 32) {
+                        NXLOG_W(kTag, "pool %p: range [0x%llx, +0x%llx) crosses chunk boundary and cannot span-import (avail 0x%llx)",
+                                static_cast<void*>(pg->base), static_cast<unsigned long long>(off),
+                                static_cast<unsigned long long>(size), static_cast<unsigned long long>(c->off + c->size - off));
+                    }
+                }
+            }
+        } else if (!c) {
+            c = pool_chunk(pg, off / pg->stride);
+        }
     }
     if (!pg || pg->failed || (off < pg->size && !c)) {
         counters().unresolved_addresses.fetch_add(1);
