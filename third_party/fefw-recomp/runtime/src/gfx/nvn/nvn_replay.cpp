@@ -3079,6 +3079,35 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                             ro_logged = true;
                             NXLOG_I("nvn", "gfx_ssbo_readonly: first read-only storage buffer bind (binding %u, stage %d)", b.binding, int(d.nvn_stage));
                         }
+                        if (!br.ok && read_only_gfx && bind.size > 0 && br.buffer && br.buffer != dummy_buffer()) {
+                            // Cross-chunk read-only graphics SSBO fallback: assemble into a temporary GPU buffer in the prologue
+                            // so disjoint chunks never silently truncate a read-only SSBO binding.
+                            gfx::Buffer tmp;
+                            if (device().create_buffer(bind.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                                       gfx::MemoryUse::GpuOnly, &tmp, "nvn cross-chunk ro ssbo") == VK_SUCCESS) {
+                                VkCommandBuffer pc = F->prologue();
+                                const VkBuffer dummy = dummy_buffer();
+                                uint64_t done = 0;
+                                if (pc) {
+                                    while (done < bind.size) {
+                                        const uint64_t rem = bind.size - done;
+                                        const BufRef ss = (done == 0) ? br : resolve_buffer(bind.addr + done, rem);
+                                        const uint64_t take = std::min<uint64_t>(rem, ss.avail);
+                                        if (!ss.buffer || ss.buffer == dummy || !take) break;
+                                        const VkBufferCopy cp{ss.offset, done, take};
+                                        vkCmdCopyBuffer(pc, ss.buffer, tmp.buffer, 1, &cp);
+                                        done += take;
+                                    }
+                                }
+                                if (done == bind.size) {
+                                    memory_barrier(pc);
+                                    bi = {tmp.buffer, 0, bind.size};
+                                    F->defer([tmp]() mutable { device().destroy_buffer(tmp); });
+                                } else {
+                                    device().destroy_buffer(tmp);
+                                }
+                            }
+                        }
                         if (br.ok && !read_only_gfx) gpu_wrote(bind.addr, bi.range, kWriteStorage);      // a storage buffer may be written by the shader
                     }
                     break;
