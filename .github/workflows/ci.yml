@@ -184,7 +184,9 @@ jobs:
           $deps = "${{ github.workspace }}/third_party/fefw-recomp/build/runtime-gfx/_deps" -replace '\\','/'
           cmake -S third_party/fefw-recomp/runtime -B build/ci -G Ninja `
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl `
-            -DNXRT_BUILD_TESTS=ON "-DFETCHCONTENT_BASE_DIR=$deps"
+            -DNXRT_BUILD_TESTS=ON -DNXRT_ASTC2BC7=OFF "-DFETCHCONTENT_BASE_DIR=$deps" `
+            "-DNXRT_VORBIS_ROOT=C:/vcpkg/installed/x64-windows-static" `
+            "-DNXRT_LIBVPX_ROOT=C:/vcpkg/installed/x64-windows-static"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build runtime and nxrt_tests
@@ -208,7 +210,7 @@ jobs:
           $deps = "${{ github.workspace }}/third_party/fefw-recomp/build/runtime-gfx/_deps" -replace '\\','/'
           cmake -S xc2/release -B build/ci-xc2-rt -G Ninja `
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl `
-            "-DFETCHCONTENT_BASE_DIR=$deps" `
+            -DNXRT_ASTC2BC7=OFF "-DFETCHCONTENT_BASE_DIR=$deps" `
             "-DNXRT_VORBIS_ROOT=C:/vcpkg/installed/x64-windows-static" `
             "-DNXRT_LIBVPX_ROOT=C:/vcpkg/installed/x64-windows-static"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
