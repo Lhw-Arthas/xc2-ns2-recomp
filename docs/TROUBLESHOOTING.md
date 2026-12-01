@@ -79,7 +79,7 @@ not help, because the driver really did fault.
 
 A report's host frames read `xc2_rt.dll+0x1a2b (nxrt::gfx::Device::create+0x3c)` when `xc2_rt.map` sits beside the
 DLL, and only offsets without it: nearly every frame of a freeze is inside that DLL. The build writes the map next to
-the DLL for this reason, and the start-up log's `host symbols:` line says whether it was read.
+the DLL and the package ships it for this reason, and the start-up log's `host symbols:` line says whether it was read.
 
 - `[nvn] gpl = 0` first. Pipeline libraries are the newest Vulkan feature this runtime uses.
 - `[nvn] async_submit = 0` second.

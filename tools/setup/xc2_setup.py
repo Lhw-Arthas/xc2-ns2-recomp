@@ -1553,7 +1553,11 @@ def copy_runtime_dlls(r, runtime_dir, install, prev_dlls=None):
     then says "built without FFmpeg" and decodes films on the CPU.
 
     When `prev_dlls` (previously shipped runtime DLL names from install-manifest.json) is given, any obsolete shipped
-    DLL no longer present in `runtime_dir` is removed beside the exe; player-added DLLs are never touched."""
+    DLL no longer present in `runtime_dir` is removed beside the exe; player-added DLLs are never touched.
+
+    The runtime's linker map travels with it the same way (xc2_rt.map): the crash report's host frames are inside the
+    DLL, and the runtime only reads a map whose "Timestamp is" line is this DLL's, so a map left behind by an older
+    build is refused rather than believed."""
     cur_paths = sorted(Path(runtime_dir).glob("*.dll"))
     cur_lower = {dll.name.lower() for dll in cur_paths}
     n = 0
@@ -1561,6 +1565,10 @@ def copy_runtime_dlls(r, runtime_dir, install, prev_dlls=None):
         if not r.dry:
             shutil.copy2(str(dll), str(Path(install) / dll.name))
         n += 1
+    maps = sorted(Path(runtime_dir).glob("*.map"))
+    for m in maps:
+        if not r.dry:
+            shutil.copy2(str(m), str(Path(install) / m.name))
     removed = []
     if isinstance(prev_dlls, list):
         for old_name in prev_dlls:
@@ -1578,6 +1586,8 @@ def copy_runtime_dlls(r, runtime_dir, install, prev_dlls=None):
         r.log("  runtime DLLs: %d beside the exe (removed obsolete: %s)" % (n, ", ".join(removed)))
     else:
         r.log("  runtime DLLs: %d beside the exe" % n)
+    if maps:
+        r.log("  runtime maps: %s beside the exe" % ", ".join(m.name for m in maps))
     return n
 
 

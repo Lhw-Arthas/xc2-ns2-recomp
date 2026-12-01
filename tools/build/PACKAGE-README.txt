@@ -50,9 +50,11 @@ instead, the launcher notices it on the next start - it compares the package's
 PAYLOAD-VERSION with the marker inside app/ - and replaces app/ with the new
 files. Unpacking the same version again just clears the leftover copy away.
 
-xc2_rt.dll and the five FFmpeg DLLs also sit at the root, beside xc2_boot.exe:
-Windows loads them from the game's own folder, so Set up copies them out of
-app/runtime. Leave them there.
+xc2_rt.dll, xc2_rt.map and the five FFmpeg DLLs also sit at the root, beside
+xc2_boot.exe: Windows loads them from the game's own folder, so Set up copies
+them out of app/runtime. Leave them there. xc2_rt.map is the runtime's symbol
+table: it turns "xc2_rt.dll+0x1a2b" in a crash report into a function name, and
+the runtime ignores a map that does not belong to the DLL it shipped with.
 
 What is new in 0.1.4
 --------------------

@@ -114,11 +114,17 @@ Say ("version       {0} (PAYLOAD-VERSION)" -f $payloadVersion)
 # --- 2. the runtime, as a DLL and the import library to link against ---------------------------------------------
 $dll = Join-Path $root 'xc2\build\release\dll\xc2_rt.dll'
 $lib = Join-Path $root 'xc2\build\release\dll\xc2_rt.lib'
+# The runtime's linker map. A crash report's host frames are inside xc2_rt.dll, and the exe is Zig-linked with no map of
+# its own, so this is the only table that can name them. It ships because a player's report is the main way a fault is
+# found; the setup copies it beside the exe with the DLL. It contains symbol names of our own binaries only - checked
+# before it was added: no lifted f_<VA> names, no paths, no game data (handover 134).
+$map = Join-Path $root 'xc2\build\release\dll\xc2_rt.map'
 Need $dll 'xc2_rt.dll (pwsh tools\build\build-release.ps1)'
 Need $lib 'xc2_rt.lib'
+Need $map 'xc2_rt.map (the runtime linker map: names the DLL frames in a crash report)'
 New-Item -ItemType Directory -Force (Join-Path $Out 'runtime') | Out-Null
-Copy-Item $dll, $lib (Join-Path $Out 'runtime') -Force
-Say ("runtime       {0:N1} MB  (xc2_rt.dll + the import library)" -f (((Get-Item $dll).Length + (Get-Item $lib).Length) / 1MB))
+Copy-Item $dll, $lib, $map (Join-Path $Out 'runtime') -Force
+Say ("runtime       {0:N1} MB  (xc2_rt.dll + the import library + xc2_rt.map)" -f (((Get-Item $dll).Length + (Get-Item $lib).Length + (Get-Item $map).Length) / 1MB))
 
 # The HUD and overlay text face (Source Han Sans SC, SIL OFL-1.1). One pan-CJK font covers Latin, kana, Hangul and the
 # CJK ideographs, so a machine with no Chinese or Korean system font still draws text instead of a row of '?'

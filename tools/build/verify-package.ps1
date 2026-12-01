@@ -134,9 +134,44 @@ if ($Mode -eq 'package') {
 }
 Need (P (Join-Path 'engine' 'xc2_setup.py'))
 
+# ---- the runtime's linker map -------------------------------------------------------------------------------------
+# Nearly every frame of a freeze report is inside xc2_rt.dll, and the exe is Zig-linked with no map of its own: this is
+# the only table that can name those frames. Checked, not merely present - a map from another build names the wrong
+# function, and the runtime refuses one whose "Timestamp is" line is not the DLL's, so a package that shipped a stale map
+# would quietly show offsets instead.
+function Get-MapTimestamp([string]$file) {
+    foreach ($l in (Get-Content -LiteralPath $file -TotalCount 8 -Encoding UTF8)) {
+        $m = [regex]::Match($l, 'Timestamp is ([0-9A-Fa-f]{8})')
+        if ($m.Success) { return [Convert]::ToUInt32($m.Groups[1].Value, 16) }
+    }
+    return $null
+}
+function Get-PeTimestamp([string]$file) {
+    $b = [System.IO.File]::ReadAllBytes($file)
+    $pe = [BitConverter]::ToInt32($b, 0x3C)
+    return [BitConverter]::ToUInt32($b, $pe + 8)
+}
+function Check-RuntimeMap([string]$mapRel, [string]$dllRel) {
+    if (-not (Test-Path -LiteralPath (Join-Path $Path $mapRel))) { Fail ('missing: ' + $mapRel); return }
+    Ok $mapRel
+    $mt = Get-MapTimestamp (Join-Path $Path $mapRel)
+    $dt = Get-PeTimestamp (Join-Path $Path $dllRel)
+    if ($null -eq $mt) { Fail ($mapRel + ' has no "Timestamp is" line, so it cannot belong to ' + $dllRel); return }
+    if ($mt -eq $dt) { Ok ($mapRel + ' belongs to ' + $dllRel) }
+    else { Fail ($mapRel + ' is from another build: map 0x' + $mt.ToString('x8') + ', dll 0x' + $dt.ToString('x8')) }
+}
+if ($Mode -eq 'package') {
+    Check-RuntimeMap (P (Join-Path 'runtime' 'xc2_rt.map')) (P (Join-Path 'runtime' 'xc2_rt.dll'))
+} else {
+    # Beside the exe: that is where the runtime looks, and where the setup copies it.
+    Check-RuntimeMap 'xc2_rt.map' 'xc2_rt.dll'
+}
+
 # ---- what must never be in either ----------------------------------------------------------------------------------
-# Our own binaries never ship with symbols. The bundled tools may keep theirs: a .pdb under tools\ is the
-# publisher's, not a debugging leftover of this project (tools\spirv_harness ships one per assembly).
+# Our own binaries never ship with a PDB. The one symbol file that does ship is the runtime's linker map, on purpose and
+# checked above: it holds names, not debug info, and it is what names a crash report's DLL frames. The bundled tools may
+# keep their PDBs: a .pdb under tools\ is the publisher's, not a debugging leftover of this project (tools\spirv_harness
+# ships one per assembly).
 # A played install writes nxrt.log by itself; that is the runtime's log, not a leftover. It still must not be in a
 # package that has never been run.
 $logAllowed = ($Mode -eq 'installed')
