@@ -2022,10 +2022,10 @@ static void arm_period_probe(uint64_t main_base) {
     }).detach();
 }
 
-// [xc2] frame_boundary = 1 (default false): drive play-mode frame pacing and low-latency markers
+// [xc2] frame_boundary = 1 (default true): drive play-mode frame pacing and low-latency markers
 // from retail 3.0.1 ml::DevGraphNx::renderSyncSys (main+0xb8eaa0; 60 Hz, 1:1 with present).
 static void arm_frame_boundary(uint64_t main_base) {
-    if (!nxrt::config_get_bool("xc2", "frame_boundary", false)) return;
+    if (!nxrt::config_get_bool("xc2", "frame_boundary", true)) return;
     static std::atomic<bool> first{false};
     const uint32_t h = nxrt::hook_add_entry(main_base + 0xb8eaa0, [](Ctx *c, uint64_t, void *) -> int {
         if (!first.exchange(true, std::memory_order_relaxed)) {
@@ -3186,7 +3186,7 @@ int main(int argc, char **argv) {
         po.renderer = gfx_renderer.get();
         po.window = !headless;
         po.overlay = !headless;
-        po.external_frame_boundary = nxrt::config_get_bool("xc2", "frame_boundary", false);
+        po.external_frame_boundary = nxrt::config_get_bool("xc2", "frame_boundary", true);
         nxrt::play::start(po);
         if (!headless) {
             xc2::nav::init(kMainBase);
