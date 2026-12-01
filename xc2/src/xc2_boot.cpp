@@ -529,7 +529,10 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
         }
         f12_was_down = f12;
         const bool f3 = down(VK_F3) || tapped(VK_F3);
-        if (f3 && !f3_was_down) xc2::nav::toggle();
+        if (f3 && !f3_was_down) {
+            if (down(VK_SHIFT)) xc2::nav::cycle_color();
+            else                xc2::nav::toggle();
+        }
         f3_was_down = f3;
         static bool f4_was_down = false;
         const bool f4 = down(VK_F4) || tapped(VK_F4);

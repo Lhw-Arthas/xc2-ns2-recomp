@@ -150,6 +150,16 @@ const SECTIONS = [
   {
     title: 'settings.sec.enhancements', icon: 'sparkles', file: 'game',
     fields: [
+      { id: 'nav_overlay', type: 'toggle', label: 'settings.navOverlay.label', sec: 'xc2', key: 'nav_overlay', def: '1',
+        hint: 'settings.navOverlay.hint' },
+      { id: 'nav_color', type: 'select', label: 'settings.navColor.label', sec: 'xc2', key: 'nav_color', def: 'aegis',
+        options: [['aegis', 'settings.navColor.aegis'], ['crimson', 'settings.navColor.crimson'], ['auto', 'settings.navColor.auto'], ['cyan', 'settings.navColor.cyan']],
+        normalize: (v) => {
+          const s = String(v).trim().toLowerCase();
+          if (s === 'crimson' || s === 'auto' || s === 'cyan') return s;
+          return 'aegis';
+        },
+        hint: 'settings.navColor.hint' },
       { id: 'voice_subtitles', type: 'toggle', label: 'settings.voiceSubtitles.label', sec: 'xc2', key: 'voice_subtitles', def: '1',
         hint: 'settings.voiceSubtitles.hint' },
       { id: 'voice_density', type: 'select', label: 'settings.voiceDensity.label', sec: 'xc2', key: 'voice_density', def: 'full',
