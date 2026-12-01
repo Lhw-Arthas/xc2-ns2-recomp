@@ -2446,7 +2446,8 @@ def prefill_stderr_reason(path):
     return ""
 
 
-def prefill_package(r, repo, install, py, harness, spirv, seconds=40, jobs=0):
+# Give cold driver pipeline builds time to finish before ending discovery.
+def prefill_package(r, repo, install, py, harness, spirv, seconds=120, jobs=0):
     """Run the game headless once and translate whatever the archive scan could not name.
 
     A handful of blocks in 3.0.1 are in no file at all - the game builds them at run time - so scanning the archive
@@ -2474,7 +2475,8 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=40, jobs=0):
         "NXRT_FS_SAVE_DIR": str(install / "save"),
         # The prefill is a real game run, only without a window: it initialises the audio device too, and the title
         # music then plays out of a "setup" that the player did not start (issue #105). Nothing here listens to it.
-        "NXRT_AUDIO_SINK": "null",
+        # The clock-paced sink is silent but still paces audio callbacks.
+        "NXRT_AUDIO_SINK": "paced",
     }
     log = install / "setup" / "prefill.log"
     errlog = install / "setup" / "prefill.err.txt"
@@ -2551,7 +2553,8 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=40, jobs=0):
         # switches went unnoticed. The failure is the case the reports called "stuck at the prefill step" - the reason
         # is in the run's own log, and the page used to show only an exit code.
         reason, short, hint = prefill_failure(log)
-        if not reason:
+        # stderr also contains regular warnings while a healthy run is still active.
+        if not reason and not killed and finished != 0:
             reason = prefill_stderr_reason(errlog)
         if reason or hint or (not killed and finished != 0):
             r.log("  prefill: the headless run named no block - the cache stays as the archive left it")
