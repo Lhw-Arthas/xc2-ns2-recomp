@@ -850,7 +850,11 @@ float compute_attachment_scale(int w, int h, int target, int flags, bool compres
     // the effects that mix it with scaled masks read every other pixel (a dot grid over the shadows). 1920 keeps that set together
     // at 1x and scales the 1920x1080 post chain and the 3840x2160 targets: the upscaler then writes the 4K output directly.
     if (w < min_w) return 1.0f;
-    if (w == h && (w & (w - 1)) == 0) return 1.0f;
+    // Power-of-two render targets (square shadow/probe maps and rectangular LUTs such as XC2's 512x256 toon ramps
+    // t158/t159) are never screen-aspect scene targets. Scaling 512x256 by a non-integer render_scale (e.g. 1.333x ->
+    // 683x341) leaves the rightmost column (x=682, u=1.0) unwritten [0,0,0], turning NdotL==1.0 character highlights
+    // into pitch-black ovals/slits (issue #115).
+    if ((w & (w - 1)) == 0 && (h & (h - 1)) == 0) return 1.0f;
     return sc;
 }
 
