@@ -43,18 +43,23 @@ See [docs/BUILD.md](docs/BUILD.md). In short: a Windows toolchain (MSVC + LLVM c
 
 ## Optional gameplay enhancements & experimental features
 
-Features that alter stock game behaviour (such as on-the-fly party/Blade switching, overlays, or other optional QoL
-mods) are welcome when they stay cleanly decoupled from the core recompilation and launcher:
+We separate optional enhancements by technical boundary rather than authorship:
 
-- **Default OFF**: gameplay-altering features must be disabled by default and leave stock input, HUD, and save I/O
-  completely untouched when off (so cheats, mods, and stock play are never affected).
-- **Self-contained module**: keep the implementation in its own files under `xc2/src/` with a single minimal entry
-  point in `xc2/src/xc2_boot.cpp` so the feature is trivial to add, disable, or remove.
-- **Keep the launcher thin**: do not add gameplay or experimental toggles to `launcher/`. Put live toggles only in
-  the in-game F1 **Gameplay / Extras** tab, registered from the title layer rather than hardcoding game-specific UI
-  into `third_party/fefw-recomp/` or the launcher.
-- **Unit-tested pure logic**: separate pure decision/state logic into a runtime-independent header and cover it with
-  host unit tests (`xc2/tests/` + `tools/tests/`).
+- **Read-only UX / accessibility overlays** (e.g. 3D navigation, voice subtitles, button prompts — read-only memory
+  inspection that never alters gameplay rules, gamepad chords, or saves) may default to ON and be exposed in the
+  launcher.
+- **Gameplay-altering / experimental features** (anything that writes game logic state, changes stock mechanics,
+  intercepts gamepad chords, or requires save guards — whether from maintainers or contributors) are welcome under
+  these four rules:
+  - **Default OFF**: disabled by default, leaving stock input, HUD, and save I/O completely untouched when off (so
+    cheats, mods, and stock play are never affected).
+  - **Self-contained module**: keep the implementation in its own files under `xc2/src/` with a single minimal entry
+    point in `xc2/src/xc2_boot.cpp` so the feature is trivial to add, disable, or remove.
+  - **Keep the launcher thin**: do not add gameplay or experimental toggles to `launcher/`. Put live toggles only in
+    the in-game F1 **Gameplay / Extras** tab, registered from the title layer rather than hardcoding game-specific UI
+    into `third_party/fefw-recomp/` or the launcher.
+  - **Unit-tested pure logic**: separate pure decision/state logic into a runtime-independent header and cover it with
+    host unit tests (`xc2/tests/` + `tools/tests/`).
 
 ## AI assistance
 
