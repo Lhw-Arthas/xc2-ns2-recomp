@@ -41,6 +41,21 @@ See [docs/BUILD.md](docs/BUILD.md). In short: a Windows toolchain (MSVC + LLVM c
 - Say which build you tested on, and what you measured. Numbers with a scene and a build are worth more than
   "it feels faster".
 
+## Optional gameplay enhancements & experimental features
+
+Features that alter stock game behaviour (such as on-the-fly party/Blade switching, overlays, or other optional QoL
+mods) are welcome when they stay cleanly decoupled from the core recompilation and launcher:
+
+- **Default OFF**: gameplay-altering features must be disabled by default and leave stock input, HUD, and save I/O
+  completely untouched when off (so cheats, mods, and stock play are never affected).
+- **Self-contained module**: keep the implementation in its own files under `xc2/src/` with a single minimal entry
+  point in `xc2/src/xc2_boot.cpp` so the feature is trivial to add, disable, or remove.
+- **Keep the launcher thin**: do not add gameplay or experimental toggles to `launcher/`. Put live toggles only in
+  the in-game F1 **Gameplay / Extras** tab, registered from the title layer rather than hardcoding game-specific UI
+  into `third_party/fefw-recomp/` or the launcher.
+- **Unit-tested pure logic**: separate pure decision/state logic into a runtime-independent header and cover it with
+  host unit tests (`xc2/tests/` + `tools/tests/`).
+
 ## AI assistance
 
 The maintainer works with an AI pair-programmer (credited in the README). Issues and pull requests may be
