@@ -237,6 +237,28 @@ static const nxrt::play::GameDefaultChange kXc2Changes[] = {
     {13, "display", "anisotropy", "0", "16"},
 };
 
+// Title-registered live toggles rendered inside the F1 Gameplay / Extras tab (no XC2-specific UI hardcoded in fefw-recomp).
+static const nxrt::play::GameToggle kXc2Toggles[] = {
+    {
+        "party_sw",
+        "xc2",
+        "party_switch",
+        false,
+        "即时切换队伍领袖",
+        "Party leader switching",
+        "开启：按住 LB + 面按钮（键盘绑定在「控制」页）在大地图与战斗中切换御刃者 / 异刃，并短暂屏蔽被占用的面按钮。"
+        "关闭：完全恢复原版输入，避免与使用 LB+A（South）的金手指（如月球跳）冲突。写入 [xc2] party_switch，实时生效。",
+        "On: hold LB + face buttons (keyboard binds are on the Controls tab) to cycle Drivers / Blades "
+        "in the field and in battle; those face buttons are masked while LB is held. Off: stock input only, "
+        "so cheats that use LB+South (e.g. moonjump) are not intercepted. Writes [xc2] party_switch; applies live.",
+        "即时切队已开启",
+        "Party leader switching on",
+        "即时切队已关闭（原版输入）",
+        "Party leader switching off (stock input)",
+        true,
+    },
+};
+
 static const nxrt::play::GameDefaults& xc2_play_defaults() {
     static const nxrt::play::GameDefaults d = [] {
         nxrt::play::GameDefaults g;
@@ -247,6 +269,8 @@ static const nxrt::play::GameDefaults& xc2_play_defaults() {
         g.vocabulary = &xc2_vocabulary();
         g.changes = kXc2Changes;
         g.change_count = static_cast<unsigned>(sizeof kXc2Changes / sizeof kXc2Changes[0]);
+        g.toggles = kXc2Toggles;
+        g.toggle_count = static_cast<unsigned>(sizeof kXc2Toggles / sizeof kXc2Toggles[0]);
         return g;
     }();
     return d;

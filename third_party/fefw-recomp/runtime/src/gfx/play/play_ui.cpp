@@ -1667,30 +1667,53 @@ void tab_controls(UiHost& host, const LiveStatus& live, Page& p, float bottom_h)
     pane_end(live);
 }
 
-// ---- Tab 4: Gameplay (features that change stock behaviour; not input tuning) -------------------------------------------------------
+// ---- Tab 4: Gameplay & Extras (runtime save safety + title-registered live toggles) ------------------------------------------------
 void tab_gameplay(const LiveStatus& live, Page& p, float bottom_h) {
     pane_begin("tab_gameplay", bottom_h);
 
-    card_group("游戏功能 (实时生效)", "Game Features (Live)");
-    {
-        bool party = config_get_bool("xc2", "party_switch", false);
-        if (card_toggle("party_sw", "即时切换队伍领袖", "Party leader switching",
-                        "开启：按住 LB + 面按钮（键盘绑定在「控制」页）在大地图与战斗中切换御刃者 / 异刃，并短暂屏蔽被占用的面按钮。"
-                        "关闭：完全恢复原版输入，避免与使用 LB+A（South）的金手指（如月球跳）冲突。写入 [xc2] party_switch，实时生效。",
-                        "On: hold LB + face buttons (keyboard binds are on the Controls tab) to cycle Drivers / Blades "
-                        "in the field and in battle; those face buttons are masked while LB is held. Off: stock input only, "
-                        "so cheats that use LB+South (e.g. moonjump) are not intercepted. Writes [xc2] party_switch; applies live.",
-                        &party, false, true)) {
-            std::string err;
-            if (!config_write("xc2", "party_switch", party ? "true" : "false", &err)) {
-                set_notice(p, tr("无法写入 party_switch：", "Could not save party_switch: ") + err, true);
-            } else {
-                set_notice(p, party ? tr("即时切队已开启", "Party leader switching on")
-                                    : tr("即时切队已关闭（原版输入）", "Party leader switching off (stock input)"),
-                           false);
+    auto draw_game_toggles = [&](bool experimental, const char* zh_group, const char* en_group) {
+        const GameDefaults* gd = game_defaults();
+        if (!gd || !gd->toggles || gd->toggle_count == 0) return;
+        bool any = false;
+        for (unsigned i = 0; i < gd->toggle_count; ++i) {
+            const GameToggle& t = gd->toggles[i];
+            if (t.id && t.section && t.key && t.experimental == experimental) {
+                any = true;
+                break;
             }
         }
+        if (!any) return;
+        card_group(zh_group, en_group);
+        for (unsigned i = 0; i < gd->toggle_count; ++i) {
+            const GameToggle& t = gd->toggles[i];
+            if (!t.id || !t.section || !t.key || t.experimental != experimental) continue;
+            bool val = config_get_bool(t.section, t.key, t.default_val);
+            const char* lzh = t.label_zh ? t.label_zh : t.key;
+            const char* len = t.label_en ? t.label_en : lzh;
+            const char* dzh = t.desc_zh ? t.desc_zh : "";
+            const char* den = t.desc_en ? t.desc_en : dzh;
+            if (card_toggle(t.id, lzh, len, dzh, den, &val, false, true)) {
+                std::string err;
+                if (!config_write(t.section, t.key, val ? "true" : "false", &err)) {
+                    set_notice(p, std::string(tr("无法写入 ", "Could not save ")) + t.key + ": " + err, true);
+                } else {
+                    const char* nzh = val ? t.on_notice_zh : t.off_notice_zh;
+                    const char* nen = val ? t.on_notice_en : t.off_notice_en;
+                    if (nzh || nen) {
+                        set_notice(p, tr(nzh ? nzh : nen, nen ? nen : nzh), false);
+                    } else {
+                        set_notice(p, std::string(tr(lzh, len)) + (val ? tr(" 已开启", " on") : tr(" 已关闭", " off")), false);
+                    }
+                }
+            }
+        }
+    };
 
+    draw_game_toggles(false, "游戏体验增强 (实时生效)", "Game Enhancements (Live)");
+    draw_game_toggles(true, "实验性玩法功能 (实时生效)", "Experimental Gameplay (Live)");
+
+    card_group("存档与系统 (实时生效)", "Save & System (Live)");
+    {
         bool backups = config_get_bool("fs", "save_backups", true);
         if (card_toggle("save_bak", "自动备份存档", "Save backups",
                         "每次存档前，把整个存档文件夹复制到旁边的 save_backups 里一个以日期时间命名的文件夹：保留最近 10 份，以及最近 7 个游玩日每天一份。"
