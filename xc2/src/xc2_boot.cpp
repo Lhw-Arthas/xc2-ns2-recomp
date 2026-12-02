@@ -1259,6 +1259,64 @@ static void arm_teardown_cadence_301(uint64_t main_base, int64_t fps) {
             static_cast<long long>(fps), static_cast<long long>((fps + 59) / 60));
 }
 
+// Retail 3.0.1 manual-exposure ring-buffer clear fix (Issue #113):
+// Cutscenes and minigames (e.g. Tiger! Tiger!, Indol cutscenes) lock manual exposure each tick via
+// f_710085f420(env, val), which writes `back->ovr = 1` (+12) and `back->val = val` (+16) into the
+// write slot `*(env + 1776)`. When the render env-update pass (f_71007e1160 via virtual thunk
+// main+0x7b02c0) consumes `front->ovr == 1` (`*(env + 1768)`), it clears BOTH `front->ovr = 0` AND
+// `back->ovr = 0` (unlike neighbouring override flags at +268/+388 which only clear `front`). When
+// `front != back` in the multi-buffered env ring, clearing `back->ovr` erases the game thread's
+// next-frame override for 4 consecutive frames, making exposure oscillate 4 frames locked / 4 frames
+// auto-adapting (an 8-frame whole-screen brightness flicker). Preserve `back->ovr = 1` across
+// main+0x7b02c0 whenever `front != back` and both were 1 before the call.
+static nxrt::GuestFn g_orig_7b02c0 = nullptr;
+
+static void wrap_env_update_7b02c0(::Ctx* c) {
+    uint64_t saved_back[4] = {};
+    if (c && c->x[0] && nxrt::mem::is_mapped(c->x[0] + 16, 8)) {
+        uint64_t mgr = 0;
+        std::memcpy(&mgr, reinterpret_cast<const void*>(c->x[0] + 16), 8);
+        if (mgr && nxrt::mem::is_mapped(mgr + 288, 32)) {
+            for (int s = 0; s < 4; ++s) {
+                uint64_t env = 0;
+                std::memcpy(&env, reinterpret_cast<const void*>(mgr + 288 + s * 8), 8);
+                if (!env || !nxrt::mem::is_mapped(env + 1768, 16)) continue;
+                uint64_t front = 0, back = 0;
+                std::memcpy(&front, reinterpret_cast<const void*>(env + 1768), 8);
+                std::memcpy(&back, reinterpret_cast<const void*>(env + 1776), 8);
+                if (!front || !back || front == back) continue;
+                if (!nxrt::mem::is_mapped(front + 12, 1) || !nxrt::mem::is_mapped(back + 12, 1)) continue;
+                uint8_t f_ovr = 0, b_ovr = 0;
+                std::memcpy(&f_ovr, reinterpret_cast<const void*>(front + 12), 1);
+                std::memcpy(&b_ovr, reinterpret_cast<const void*>(back + 12), 1);
+                if (f_ovr == 1 && b_ovr == 1) saved_back[s] = back;
+            }
+        }
+    }
+    if (g_orig_7b02c0) g_orig_7b02c0(c);
+    static std::atomic<bool> logged_once{false};
+    for (int s = 0; s < 4; ++s) {
+        if (!saved_back[s]) continue;
+        uint8_t cur = 0;
+        std::memcpy(&cur, reinterpret_cast<const void*>(saved_back[s] + 12), 1);
+        if (cur == 0) {
+            const uint8_t one = 1;
+            std::memcpy(reinterpret_cast<void*>(saved_back[s] + 12), &one, 1);
+            if (!logged_once.exchange(true, std::memory_order_relaxed)) {
+                NXLOG_I("xc2", "manual_exposure: preserved back-buffer override flag against front-consume clear (#113)");
+            }
+        }
+    }
+}
+
+static void arm_manual_exposure_ring_fix_301(uint64_t main_base) {
+    g_orig_7b02c0 = nxrt::fn_lookup(main_base + 0x7b02c0ull);
+    if (g_orig_7b02c0) {
+        nxrt::fn_register(main_base + 0x7b02c0ull, wrap_env_update_7b02c0);
+        NXLOG_I("xc2", "manual_exposure: wrapped retail 3.0.1 env-update thunk at main+0x7b02c0 (#113)");
+    }
+}
+
 static void arm_frame_rate(uint64_t main_base) {
     const int64_t fps = nxrt::config_get_int("xc2", "fps", 0);
     // [nvn] present_ahead (HANDOVER 61): the guest used to be kept from leading the replay because it rewrote data the GPU was
@@ -1303,11 +1361,14 @@ static void arm_frame_rate(uint64_t main_base) {
     if (!nxrt::config_has("nvn", "early_fragment_tests")) nxrt::config_set("nvn", "early_fragment_tests", "early");
     NXLOG_I("xc2", "present_ahead = %s (auto = 1 while [nvn] mirror_capture is on, else 0; [nvn] present_ahead overrides this default)",
             nxrt::config_get_str("nvn", "present_ahead", "").c_str());
-    if (fps <= 0) return;
     const uint64_t period_addr = main_base + 0xf65a44;      // the 1/60 the vsync-period virtual loads (0x3C888889) on 3.0.0
     float old = 0.0f;
     const bool has_300_slot = nxrt::mem::is_mapped(period_addr, 4) &&
                               (std::memcpy(&old, reinterpret_cast<const void*>(period_addr), 4), std::fabs(old - (1.0f / 60.0f)) <= 1e-4f);
+    if (!has_300_slot) {
+        arm_manual_exposure_ring_fix_301(main_base);
+    }
+    if (fps <= 0) return;
     if (!has_300_slot) {
         g_fps_main_base = main_base;
         const float init_step = static_cast<float>(1.0 / static_cast<double>(fps));
