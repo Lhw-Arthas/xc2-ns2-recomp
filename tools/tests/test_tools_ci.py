@@ -65,6 +65,24 @@ class ShaderAndCiToolsTests(unittest.TestCase):
         self.assertEqual(scan("tools/analysis/vk_entry_map.py", r"C:\VulkanSDK\1.4.363.0"), [])
         self.assertEqual(scan("AGENTS.md", "grep inside docs/internal/handover/ when needed"), [])
 
+    def test_report_resolve_install_root(self):
+        import tempfile
+        from pathlib import Path
+        sys.path.insert(0, str(ROOT / "tools"))
+        import report
+        with tempfile.TemporaryDirectory(prefix="xc2_report_root_") as td:
+            base = Path(td)
+            # #92 phase-2 split layout: <install>/app/tools/report.py -> <install>
+            split_script = base / "install" / "app" / "tools" / "report.py"
+            split_script.parent.mkdir(parents=True)
+            split_script.write_text("", encoding="utf-8")
+            self.assertEqual(Path(report.resolve_install_root(str(split_script))), base / "install")
+            # Legacy flat / repo checkout layout: <install>/tools/report.py -> <install>
+            flat_script = base / "flat" / "tools" / "report.py"
+            flat_script.parent.mkdir(parents=True)
+            flat_script.write_text("", encoding="utf-8")
+            self.assertEqual(Path(report.resolve_install_root(str(flat_script))), base / "flat")
+
 
 if __name__ == "__main__":
     unittest.main()
