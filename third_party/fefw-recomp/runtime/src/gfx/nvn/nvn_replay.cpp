@@ -1049,6 +1049,77 @@ VkExtent2D viewport_extent() {
     return {px(w, lim.maxFramebufferWidth), px(h, lim.maxFramebufferHeight)};
 }
 
+// Small (1x1) CPU-accessible colour render targets written during the current submission: copied back to their guest
+// pool storage via a tiny Readback ring once the submission finishes. Games on unified Switch memory (e.g. XC2's
+// ping-pong 1x1 R16F auto-exposure luminance targets, issues #149/#168) read these texels directly from CPU-mapped
+// pool memory without calling nvnTextureReadTexels / nvnTextureInvalidateTexels.
+constexpr uint32_t kRtRbSlots = 128;
+constexpr uint32_t kRtRbStride = 16;   // >= max uncompressed texel size (RGBA32F = 16 B) and Vulkan bufferOffset alignment
+gfx::Buffer g_rt_rb_buf;
+uint32_t g_rt_rb_cursor = 0;
+std::vector<be::Ref<Texture>> g_rt_cpu_readback;
+
+void note_rt_cpu_readback(Texture* t, uint32_t level, uint32_t layer) {
+    if (!t || !t->mem || t->overflow || !t->fmt || t->fmt->aspect != kAspectColor || t->fmt->compressed) return;
+    if (!t->fmt->bytes || t->fmt->bytes > kRtRbStride) return;
+    if (level != 0 || layer != 0 || t->b.width != 1 || t->b.height != 1 || t->b.depth > 1 || t->layers != 1) return;
+    if (tex_vk_format(t) != t->fmt->vk || tex_aspect(t) != VK_IMAGE_ASPECT_COLOR_BIT) return;
+    const VkExtent3D e = tex_image_extent(t, 0);
+    if (e.width != 1 || e.height != 1) return;
+    for (const auto& r : g_rt_cpu_readback) {
+        if (r.get() == t) return;
+    }
+    g_rt_cpu_readback.push_back(be::Ref<Texture>::share(t));
+}
+
+void flush_rt_cpu_readback() {
+    if (g_rt_cpu_readback.empty() || !F) return;
+    end_pass();
+    if (!g_rt_rb_buf) {
+        if (device().create_buffer(static_cast<VkDeviceSize>(kRtRbSlots) * kRtRbStride,
+                                   VK_BUFFER_USAGE_TRANSFER_DST_BIT, gfx::MemoryUse::Readback,
+                                   &g_rt_rb_buf, "nvn 1x1 rt readback") != VK_SUCCESS) {
+            g_rt_cpu_readback.clear();
+            return;
+        }
+    }
+    bool any = false;
+    static std::atomic<int> s_logged{0};
+    for (const auto& ref : g_rt_cpu_readback) {
+        Texture* t = ref.get();
+        if (!t || t->destroyed.load() || !t->mem || !t->fmt || !tex_copy_source_ok(t)) continue;
+        const VkImage img = tex_image(t);
+        if (!img) continue;
+        const uint32_t bytes = t->fmt->bytes;
+        const uint32_t off = (g_rt_rb_cursor++ & (kRtRbSlots - 1)) * kRtRbStride;
+        tex_transition(t, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkBufferImageCopy c = {};
+        c.bufferOffset = off;
+        c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        c.imageExtent = {1, 1, 1};
+        vkCmdCopyImageToBuffer(F->cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_rt_rb_buf.buffer, 1, &c);
+        any = true;
+        defer_destroy([ref, off, bytes]() {
+            if (!g_rt_rb_buf || !g_rt_rb_buf.mapped || !ref || ref->destroyed.load() || !ref->mem) return;
+            device().invalidate_buffer(g_rt_rb_buf);
+            const uint8_t* src = static_cast<const uint8_t*>(g_rt_rb_buf.mapped) + off;
+            std::memcpy(ref->mem, src, bytes);
+            if (s_logged.fetch_add(1) < 4) {
+                NXLOG_I(kTag, "rt_cpu_readback: 1x1 texture %u (%s, %u B) -> pool 0x%llx",
+                        ref->id, ref->fmt && ref->fmt->name ? ref->fmt->name : "?", bytes,
+                        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(ref->mem)));
+            }
+        });
+    }
+    if (any) {
+        VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(F->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    }
+    g_rt_cpu_readback.clear();
+}
+
 // Starts a pass on the current render targets if none is open for them. False when there is nothing to render to. `writes`: the program
 // writes images or buffers, so a draw without render targets still has an effect; it gets a pass without attachments over its viewports
 // (Fortune's Weave's SSAO deinterleaves depth and stores its occlusion into 2D arrays from such draws).
@@ -1125,6 +1196,7 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
             : ((cf >> i & 1u) ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         tex_transition(t, *F, cl);
         tex_mark_gpu_written(t);
+        note_rt_cpu_readback(t, P.color[i].level, P.color[i].layer);
         VkImageView v = tex_attachment_view(t, P.color[i].level, P.color[i].layer, P.color[i].layers, P.color[i].view_format, int_outputs_wanted());
         if (!v) continue;
         colors[i].imageView = v;
@@ -7993,6 +8065,7 @@ void replay_begin_submit(Frame& f) {
     g_pending_write_mem = false;
     g_wm_last_addr = g_wm_last_size = 0;
     g_pending_reports.clear();
+    g_rt_cpu_readback.clear();
     g_pending_rep_lo = UINT64_MAX;
     g_pending_rep_hi = 0;
     g_key_dummy_binding = 0;
@@ -8146,6 +8219,7 @@ void replay_end_submit(Frame& f) {
     }
     flush_pending_reports();
     end_pass();
+    flush_rt_cpu_readback();
     if (mirror_capture_on()) mirror_capture_end(F->cb);   // GPU writes in the copies back to the pools before the serial signals
     mirror_end_submit();
     if ((f.serial & 127) == 0 && !g_fb_clone.empty()) fb_sweep(f.serial);
@@ -8187,6 +8261,7 @@ void replay_abort_submit() {
     g_pending_write_mem = false;
     g_wm_last_addr = g_wm_last_size = 0;
     g_pending_reports.clear();
+    g_rt_cpu_readback.clear();
     g_pending_rep_lo = UINT64_MAX;
     g_pending_rep_hi = 0;
     g_vb_dirty_mask = 0xFFFF;
@@ -8225,6 +8300,9 @@ void replay_shutdown() {
     raw_binds_reset();
     P = Pass();
     g_pending.clear();
+    g_rt_cpu_readback.clear();
+    if (g_rt_rb_buf) { device().destroy_buffer(g_rt_rb_buf); g_rt_rb_buf = gfx::Buffer(); }
+    g_rt_rb_cursor = 0;
     out_reset();
     for (auto& kv : g_shadows) {   // left at exit otherwise (the validation layer reports them at vkDestroyDevice)
         if (!kv.second.buf) continue;
