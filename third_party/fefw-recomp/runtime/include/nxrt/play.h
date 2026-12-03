@@ -98,6 +98,14 @@ struct LivePadConfig {
 };
 LivePadConfig live_pad_config();
 
+// The binding context, for a game that knows better than the play layer when it is in a menu. Play mode normally decides this once per
+// frame from its own frame hook (GamePlay::frame_update); a game without that hook can report it here instead, once per rendered frame.
+// Nothing else changes: a binding of the given context applies, an `all` binding still applies unless the same input has a binding of
+// that context. Call it only while the game is running, from the render thread. Values are nxrt::play::Ctx (All 0, Play 1, Alt 2, Map 3,
+// Menu 4, Inspect 5); an out-of-range value is ignored.
+void set_external_context(int ctx);
+int external_context();
+
 // [prompts] style keyboard, for games that draw their own prompt glyphs (XC2): the short label of the input bound to each prompt
 // slot, in the order the game patches its button cells: A, B, X, Y, Minus, Plus, L, R, ZL, ZR, ZL2, ZR2. "" when nothing is bound.
 // Recomputed when the bindings change; `epoch` is the settings epoch it was computed for, so a caller can skip its own work while it

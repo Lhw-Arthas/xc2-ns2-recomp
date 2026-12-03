@@ -1791,6 +1791,18 @@ PromptKeyLabels live_prompt_key_labels() {
 
 uint64_t live_prompt_key_epoch() { return g().key_labels_pub.load(std::memory_order_acquire); }
 
+void set_external_context(int ctx) {
+    if (ctx <= static_cast<int>(Ctx::All) || ctx >= static_cast<int>(Ctx::kCount)) return;
+    G& st = g();
+    if (!st.engine) return;
+    st.engine->set_context(static_cast<Ctx>(ctx), now_ns());
+}
+
+int external_context() {
+    G& st = g();
+    return st.engine ? static_cast<int>(st.engine->context()) : static_cast<int>(Ctx::Menu);
+}
+
 LivePadConfig live_pad_config() {
     const G& st = g();
     LivePadConfig c;

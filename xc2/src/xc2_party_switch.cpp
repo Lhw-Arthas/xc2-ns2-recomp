@@ -16,6 +16,8 @@
 #include "nxrt/memory.h"
 #include "nxrt/services_api.h"
 
+#include "xc2_prompts.h"
+
 namespace xc2::party {
 namespace {
 
@@ -1054,7 +1056,10 @@ void wrap_game_applet_update(::Ctx* c) {
     g_restore_pending.store(next_restore_pending(g_was_enabled, feature_on, g_restore_pending.load(std::memory_order_relaxed)),
                             std::memory_order_relaxed);
     g_was_enabled = feature_on;
-    if (c && (feature_on || g_restore_pending.load(std::memory_order_relaxed))) update_game_menu_state(c);
+    // The keyboard/mouse prompt style also needs the menu state: it is what decides whether the binding context is Menu or Play, and that
+    // is what lets one physical key mean "select" in a menu and "move" in the field. Gamepad styles do not ask, so they pay nothing.
+    if (c && (feature_on || g_restore_pending.load(std::memory_order_relaxed) || xc2::prompts::keyboard_style_active()))
+        update_game_menu_state(c);
     const bool ready = feature_on && is_cycle_state_ready(false);
     g_chord_ready.store(ready, std::memory_order_relaxed);
     if (!feature_on) {
@@ -1092,6 +1097,8 @@ void register_hook(uint64_t rva, nxrt::GuestFn wrapper, nxrt::GuestFn& orig_out,
 bool enabled() {
     return g_enabled.load(std::memory_order_relaxed);
 }
+
+bool main_menu_open() { return g_game_menu_open; }
 
 void sync_enabled() {
     g_enabled.store(nxrt::config_get_bool("xc2", "party_switch", false), std::memory_order_relaxed);

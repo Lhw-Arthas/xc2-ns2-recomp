@@ -23,6 +23,10 @@ bool is_active();
 // Switch is always false.
 bool swap_confirm_active();
 
+// True while the effective prompt style is keyboard/mouse (the style that draws key labels). The binding context is only driven from
+// here, so a gamepad user never sees a different context than before.
+bool keyboard_style_active();
+
 // Called once per rendered frame from the HUD callback (low-cost: only scans periodically or when style/battle state changes).
 void tick();
 

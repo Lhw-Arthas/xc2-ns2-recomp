@@ -412,5 +412,8 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
   - `runtime/src/gfx/play/prompt_resolve.{h,cpp}`: `input_for_act()` answers the input bound to an action (a key first, then the mouse), which is what a prompt for an axis needs - `input_for_button()` only knows buttons, and a stick or a d-pad has none.
   - `runtime/include/nxrt/play.h`, `runtime/src/gfx/play/play.cpp`: `PromptKeyLabels::label` grows to sixteen entries. 12..15 are the axis prompts, written as one character per side ("AD", "JL", "ZC"): the left stick's horizontal pair, the right stick's, the d-pad's horizontal pair and its vertical pair.
 
+- **2026-12-03 (external binding context for a game without a frame hook):**
+  - `runtime/include/nxrt/play.h`, `runtime/src/gfx/play/play.cpp`: `set_external_context(int)` / `external_context()`. Play mode normally picks the binding context once per frame from `GamePlay::frame_update`, a hook a game without a per-frame site does not have; such a game can now report it itself once per rendered frame. Nothing else changes: a binding of the given context applies, an `all` binding still applies unless the same input has a binding of that context.
+
 - **2026-12-03 (BC7 preset per patch call; prompt atlases stop using the photographic one):**
   - `runtime/include/nxrt/tex_patch.h`, `runtime/src/gfx/nvn/nvn_tex_patch.cpp`: `texture_patch_rgba()` takes an optional `bc7_quality` (bc7e preset, -1 = the library default 5 "veryslow"). Procedurally drawn art does not need the preset meant for photographs: measured on a 64x64 badge, one cell encodes in 6.86 ms at preset 5 and 1.61 ms at preset 2, and a full twelve-cell 512x256 atlas was the 160 ms hitch when a game switched its prompt style. Existing callers keep the default.

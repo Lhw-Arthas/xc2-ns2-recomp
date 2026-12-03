@@ -18,6 +18,7 @@
 #include <nxrt/tex_patch.h>
 
 #include "xc2_nav_mesh.h"
+#include "xc2_party_switch.h"
 
 namespace xc2::prompts {
 namespace {
@@ -787,6 +788,7 @@ std::atomic<bool> g_ticked{false};          // true once tick() has run at least
 // The one answer both sides use (pad mapping in xc2_boot.cpp, glyphs here): computed in tick() from the style, the battle stance and
 // [prompts] confirm. Write-only otherwise.
 std::atomic<bool> g_swap_ab{false};
+std::atomic<bool> g_keyboard_style{false};   // true while the effective style is keyboard/mouse (drives the binding context)
 // How many cells the last tick actually painted. A repaint is a one-off after a style or binding change; if this ever stays non-zero
 // the cache is not holding, and that is what a 9 fps keyboard style looked like (issue: the QTE branch forgot to record its epoch).
 uint64_t g_paints = 0;
@@ -1243,6 +1245,10 @@ bool is_active() {
     return g_ticked.load(std::memory_order_relaxed);
 }
 
+bool keyboard_style_active() {
+    return g_keyboard_style.load(std::memory_order_relaxed);
+}
+
 bool swap_confirm_active() {
     // Computed once per frame in tick() from the style, the battle stance and [prompts] confirm, so the pad mapping in xc2_boot.cpp and
     // the glyphs drawn here can never disagree (issue #146).
@@ -1274,6 +1280,20 @@ void tick() {
     const bool confirm_east = (pcfg.prompt_confirm == 1);
     const bool swap_ab = non_switch && !in_battle_stance && !confirm_east;
     g_swap_ab.store(swap_ab, std::memory_order_relaxed);
+
+    // Keyboard/mouse only: pick the binding context from the game's own menu state, so one physical key can mean "select" in a menu and
+    // "move" in the field. Gamepad styles leave the context exactly as the play layer had it.
+    const bool keyboard = (style == kStyleKeyboard);
+    g_keyboard_style.store(keyboard, std::memory_order_relaxed);
+    if (keyboard) {
+        const bool menu = xc2::party::main_menu_open();
+        // nxrt::play::Ctx: Play = 1, Menu = 4 (play_types.h).
+        const int want = menu ? 4 : 1;
+        if (nxrt::play::external_context() != want) {
+            nxrt::play::set_external_context(want);
+            NXLOG_I(kTag, "binding context -> %s (keyboard style)", menu ? "menu" : "play");
+        }
+    }
 
     const bool style_changed = (static_cast<int>(style) != s.last_style);
     const bool swap_changed = (static_cast<int>(swap_ab) != s.last_swap_ab);
