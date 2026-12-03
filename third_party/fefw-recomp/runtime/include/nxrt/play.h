@@ -104,7 +104,10 @@ LivePadConfig live_pad_config();
 // stays the same. Any thread (takes the settings lock briefly).
 struct PromptKeyLabels {
     uint64_t epoch = 0;
-    char label[12][16] = {};
+    // 0..11: the twelve button cells of the game's prompt atlases, in the order it patches them.
+    // 12..15: the axis prompts, which are not buttons: the left stick's horizontal pair, the right stick's, the d-pad's horizontal
+    // pair and its vertical pair, each written as one character per side ("AD", "JL", "ZC").
+    char label[16][16] = {};
 };
 PromptKeyLabels live_prompt_key_labels();
 // The epoch of the bindings the labels above were computed for, as a lock-free atomic: a caller that caches the labels can compare this

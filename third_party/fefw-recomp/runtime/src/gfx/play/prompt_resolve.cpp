@@ -114,6 +114,20 @@ const char* icon_asset_uuid(Icon i) { const PromptIcon* p = icon_of(i); return p
 const char* icon_pak_file(Icon i) { const PromptIcon* p = icon_of(i); return p ? p->pak : ""; }
 const char* icon_front_uuid(Icon i) { const PromptIcon* p = icon_of(i); return p ? p->front_uuid : nullptr; }
 
+bool input_for_act(const Settings& s, Ctx ctx, Act act, InputId* out) {
+    if (act == Act::None) return false;
+    const Ctx order[] = {ctx, Ctx::Play, Ctx::Menu, Ctx::Alt, Ctx::Map, Ctx::Inspect, Ctx::All};
+    for (int pass = 0; pass < 2; ++pass)
+        for (Ctx c : order)
+            for (const Binding& bd : s.bindings) {
+                if (bd.act != act || !binding_applies(s, bd, c)) continue;
+                if (pass == 0 && bd.in.kind != InKind::Key) continue;
+                *out = bd.in;
+                return true;
+            }
+    return false;
+}
+
 std::string kbm_pack_name(const InputId& id) {
     const std::string n = lower_ascii(input_name(id));
     return n.empty() ? std::string() : "kbm/" + n;

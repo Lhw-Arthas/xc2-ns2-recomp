@@ -685,7 +685,21 @@ struct CellRect {
 constexpr int kUiSlotCount = 12;
 constexpr int kQteSlotCount = 4;
 
-std::array<CellRect, kUiSlotCount> ui_rects(uint32_t c) {
+// The axis prompts that share those atlases: a stick and the d-pad are not buttons, so they are patched separately and only for the
+// keyboard style (a pad's own stick and d-pad icons are already right). Cell map read off the decoded atlas (handover 152, section 612).
+struct ExtraSlot {
+    uint32_t x, y;   // cell in the 8x4 grid
+    int label;       // index into PromptKeyLabels::label
+};
+constexpr int kExtraSlotCount = 3;
+constexpr ExtraSlot kExtraSlots[kExtraSlotCount] = {
+    {0, 0, 14},   // the d-pad diamond ("select" in the bottom bar) -> the d-pad's horizontal pair
+    {1, 1, 12},   // L stick press ("free cursor")                    -> the left stick's horizontal pair
+    {2, 1, 13},   // R stick press                                    -> the right stick's horizontal pair
+};
+constexpr int kUiTotalSlots = kUiSlotCount + kExtraSlotCount;
+
+std::array<CellRect, kUiTotalSlots> ui_rects(uint32_t c) {
     return {{
         {7 * c, 0 * c, c, c},  // A
         {0 * c, 1 * c, c, c},  // B
@@ -699,6 +713,9 @@ std::array<CellRect, kUiSlotCount> ui_rects(uint32_t c) {
         {0 * c, 2 * c, c, c},  // ZR
         {3 * c, 2 * c, c, c},  // ZL2
         {4 * c, 2 * c, c, c},  // ZR2
+        {kExtraSlots[0].x * c, kExtraSlots[0].y * c, c, c},  // d-pad diamond
+        {kExtraSlots[1].x * c, kExtraSlots[1].y * c, c, c},  // L stick press
+        {kExtraSlots[2].x * c, kExtraSlots[2].y * c, c, c},  // R stick press
     }};
 }
 
@@ -1035,7 +1052,7 @@ bool apply_to_texture(PromptState& s, TrackedTex& tex, EffectiveStyle style, boo
     const bool glow = (tex.kind == kAtlasButton);
     const uint32_t cell = glow ? 64u : 48u;
     const auto rects = ui_rects(cell);
-    if (tex.orig_blocks.size() != kUiSlotCount) return false;
+    if (tex.orig_blocks.size() != kUiTotalSlots) return false;
 
     std::vector<uint8_t> rgba;
     // 1) Face buttons A(0), B(1), X(2), Y(3). When only battle state flipped, touch ONLY slots 0 & 1 (zero re-encode!).
@@ -1109,6 +1126,21 @@ bool apply_to_texture(PromptState& s, TrackedTex& tex, EffectiveStyle style, boo
             }
             if (!ok) return false;
         }
+
+        // 3) The axis prompts: the d-pad diamond and the two stick-press icons. A pad's own icons already name the right control, so
+        // only the keyboard style replaces them; anything else (or an axis with nothing bound) puts the game's cell back.
+        for (int e = 0; e < kExtraSlotCount; ++e) {
+            const int slot = kUiSlotCount + e;
+            const CellRect& r = rects[slot];
+            const char* label = keyboard ? (labels ? labels[kExtraSlots[e].label] : "") : "";
+            if (!label || !*label) {
+                const auto& b = tex.orig_blocks[slot];
+                if (!nxrt::gfx::texture_write_blocks(tex.id, 0, r.x, r.y, r.w, r.h, b.data(), b.size())) return false;
+                continue;
+            }
+            render_ui_badge(cell, glow, kGlyphText, slot, label, rgba);
+            if (!nxrt::gfx::texture_patch_rgba(tex.id, 0, r.x, r.y, r.w, r.h, rgba.data(), kPromptBc7Quality)) return false;
+        }
     }
 
     tex.applied_style = style;
@@ -1138,8 +1170,8 @@ bool snapshot_original(PromptState& s, TrackedTex& tex) {
     }
     const uint32_t cell = (tex.kind == kAtlasButton) ? 64u : 48u;
     const auto rects = ui_rects(cell);
-    tex.orig_blocks.resize(kUiSlotCount);
-    for (int i = 0; i < kUiSlotCount; ++i) {
+    tex.orig_blocks.resize(kUiTotalSlots);
+    for (int i = 0; i < kUiTotalSlots; ++i) {
         if (!nxrt::gfx::texture_read_blocks(tex.id, 0, rects[i].x, rects[i].y, rects[i].w, rects[i].h, &tex.orig_blocks[i]))
             return false;
     }
@@ -1230,10 +1262,11 @@ void tick() {
     static uint64_t said_labels_epoch = ~0ull;
     if (style == kStyleKeyboard && (style_changed || said_labels_epoch != key_labels.epoch)) {
         said_labels_epoch = key_labels.epoch;
-        NXLOG_I(kTag, "keyboard labels: A=%s B=%s X=%s Y=%s -=%s +=%s L=%s R=%s ZL=%s ZR=%s",
+        NXLOG_I(kTag, "keyboard labels: A=%s B=%s X=%s Y=%s -=%s +=%s L=%s R=%s ZL=%s ZR=%s | stickL=%s stickR=%s dpad=%s",
                 key_labels.label[0], key_labels.label[1], key_labels.label[2], key_labels.label[3],
                 key_labels.label[4], key_labels.label[5], key_labels.label[6], key_labels.label[7],
-                key_labels.label[8], key_labels.label[9]);
+                key_labels.label[8], key_labels.label[9],
+                key_labels.label[12], key_labels.label[13], key_labels.label[14]);
     }
 
     // Periodically scan for newly created prompt atlas textures (e.g. QTE atlases loaded on entering battle).

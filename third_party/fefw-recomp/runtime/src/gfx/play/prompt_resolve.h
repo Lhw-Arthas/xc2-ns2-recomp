@@ -76,6 +76,10 @@ std::string resolve_icon(const ResolveIn& in, Icon icon);
 // settings page appends). A button bound only to the mouse still answers with it. Default false: the icon pack path is unchanged.
 bool input_for_button(const Settings& s, Ctx ctx, Btn b, InputId* out, bool prefer_key = false);
 
+// The input bound to an action in the given context: the first key that applies, then any other input (mouse, wheel). This is the
+// axis side of input_for_button: a stick or a d-pad is not a button, so a prompt for one has to name the key that drives it.
+bool input_for_act(const Settings& s, Ctx ctx, Act act, InputId* out);
+
 // Pack entry name of an input: "kbm/w", "kbm/left ctrl", "kbm/mouse1", "kbm/wheelup".
 std::string kbm_pack_name(const InputId& id);
 

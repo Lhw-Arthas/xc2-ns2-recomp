@@ -1763,6 +1763,26 @@ PromptKeyLabels live_prompt_key_labels() {
             const std::string s = kbm_short_label(id);
             std::snprintf(st.key_labels[i], sizeof st.key_labels[i], "%s", s.c_str());
         }
+        // The axis prompts: a stick or a d-pad is not a button, so these name the key on each side of the axis. One character per
+        // side keeps the label inside a small badge ("AD", "JL", "ZC"); a side nothing is bound to contributes nothing.
+        static const Act kAxis[4][2] = {
+            {Act::MoveLeft, Act::MoveRight},   // 12: left stick, horizontal
+            {Act::LookLeft, Act::LookRight},   // 13: right stick, horizontal
+            {Act::DpadLeft, Act::DpadRight},   // 14: d-pad, horizontal
+            {Act::DpadUp, Act::DpadDown},      // 15: d-pad, vertical
+        };
+        for (int a = 0; a < 4; ++a) {
+            char side[2] = {0, 0};
+            for (int k = 0; k < 2; ++k) {
+                InputId id;
+                if (!input_for_act(st.settings, Ctx::Play, kAxis[a][k], &id)) continue;
+                const std::string s = kbm_short_label(id);
+                side[k] = s.empty() ? 0 : s[0];
+            }
+            st.key_labels[12 + a][0] = side[0];
+            st.key_labels[12 + a][1] = side[1];
+            st.key_labels[12 + a][2] = 0;
+        }
     }
     std::memcpy(out.label, st.key_labels, sizeof out.label);
     st.key_labels_pub.store(out.epoch, std::memory_order_release);
