@@ -482,6 +482,7 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
     if (off) return;
     int kx = 0, ky = 0, klx = 0, kly = 0;       // keyboard sticks (full deflection)
     uint64_t kb = 0;
+    bool mouse_moved = false;                   // the mouse counts moved this poll (for [prompts] style = auto)
     // Keys belong to the window that has the focus. SDL's own focus flag never changes here (nothing pumps its event
     // queue), so ask Win32 for the foreground window: the same answer without needing an event pump.
     const HWND own = static_cast<HWND>(nxrt::platform::native_hwnd());
@@ -534,6 +535,7 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
             // instead of handing the game only the last 5 ms of it (which is what made the camera crawl).
             static double acc_x = 0.0, acc_y = 0.0;
             const nxrt::input::MouseDelta d = nxrt::input::mouse_delta_take();
+            if (d.dx != 0.0 || d.dy != 0.0) mouse_moved = true;
             acc_x += d.dx;
             acc_y += d.dy;
             const double full = (std::max)(1.0, static_cast<double>(nxrt::play::live_pad_config().mouse_stick_scale));
@@ -904,6 +906,18 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
         if (face & btn(kBtnB)) pb |= btn(kBtnDown);
         if (face & btn(kBtnX)) pb |= btn(kBtnLeft);
         if (face & btn(kBtnY)) pb |= btn(kBtnRight);
+    }
+    // [prompts] style = auto follows the device used last. The play layer tracks that from its own frame hook, which this game does not
+    // have, so it would stay "keyboard" for the whole session once a key had been pressed; report it from here instead.
+    {
+        static int last = -1;
+        const bool pad_now = (pb != 0) || px != 0 || py != 0 || prx != 0 || pry != 0;
+        const bool kbm_now = (kb != 0) || mouse_moved;
+        const int dev = pad_now ? 2 : (kbm_now ? 1 : last);
+        if (dev >= 0 && dev != last) {
+            last = dev;
+            xc2::prompts::note_last_device(dev);
+        }
     }
     const uint64_t b_all = kb | pb;
     const int sx = kx ? kx : px, sy = ky ? ky : py, rx = klx ? klx : prx, ry = kly ? kly : pry;

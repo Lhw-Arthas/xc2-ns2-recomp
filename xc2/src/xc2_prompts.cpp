@@ -834,6 +834,7 @@ std::atomic<bool> g_ticked{false};          // true once tick() has run at least
 // [prompts] confirm. Write-only otherwise.
 std::atomic<bool> g_swap_ab{false};
 std::atomic<bool> g_keyboard_style{false};   // true while the effective style is keyboard/mouse (drives the binding context)
+std::atomic<int> g_last_device{-1};         // 1 keyboard/mouse, 2 pad, -1 not seen yet (see note_last_device)
 // How many cells the last tick actually painted. A repaint is a one-off after a style or binding change; if this ever stays non-zero
 // the cache is not holding, and that is what a 9 fps keyboard style looked like (issue: the QTE branch forgot to record its epoch).
 uint64_t g_paints = 0;
@@ -1286,6 +1287,10 @@ void note_pad_kind(int pad_kind) {
     g_pad_kind.store(pad_kind, std::memory_order_relaxed);
 }
 
+void note_last_device(int device) {
+    if (device == 1 || device == 2) g_last_device.store(device, std::memory_order_relaxed);
+}
+
 bool is_active() {
     return g_ticked.load(std::memory_order_relaxed);
 }
@@ -1307,7 +1312,9 @@ void tick() {
 
     const nxrt::play::LivePadConfig pcfg = nxrt::play::live_pad_config();
     const EffectiveStyle style =
-        resolve_effective_style(pcfg.prompt_style, g_pad_kind.load(std::memory_order_relaxed), pcfg.label_abxy, pcfg.last_device);
+        resolve_effective_style(pcfg.prompt_style, g_pad_kind.load(std::memory_order_relaxed), pcfg.label_abxy,
+                                g_last_device.load(std::memory_order_relaxed) >= 0 ? g_last_device.load(std::memory_order_relaxed)
+                                                                                  : pcfg.last_device);
     // The keyboard labels only change with the bindings: ask the lock-free epoch first, and take the snapshot (which does lock) only
     // when it moved. Fetched before the scan so a texture tracked this frame is painted with the current bindings.
     const uint64_t key_epoch = nxrt::play::live_prompt_key_epoch();
