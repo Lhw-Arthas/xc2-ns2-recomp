@@ -1772,10 +1772,13 @@ PromptKeyLabels live_prompt_key_labels() {
             {Act::DpadUp, Act::DpadDown},      // 15: d-pad, vertical
         };
         for (int a = 0; a < 4; ++a) {
+            // The sticks are used in play, the d-pad in menus, and a config can bind them differently per context (that is the point of
+            // [bindings.menu]): ask where the prompt actually appears.
+            const Ctx where = (a < 2) ? Ctx::Play : Ctx::Menu;
             char side[2] = {0, 0};
             for (int k = 0; k < 2; ++k) {
                 InputId id;
-                if (!input_for_act(st.settings, Ctx::Play, kAxis[a][k], &id)) continue;
+                if (!input_for_act(st.settings, where, kAxis[a][k], &id)) continue;
                 const std::string s = kbm_short_label(id);
                 side[k] = s.empty() ? 0 : s[0];
             }
