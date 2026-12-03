@@ -1362,22 +1362,22 @@ NXTEST(keyboard_label_prefers_a_digit_key) {
     s.bindings.push_back(Binding{InputId{InKind::Mouse, 1}, Ctx::All, Act::BtnA, Trig::Press, 0});
     InputId out;
     // No digit bound: a key beats the mouse button even though the mouse comes first in the file.
-    REQUIRE(input_for_button(s, Ctx::Menu, Btn::A, &out, true));
+    REQUIRE(input_for_button(s, Ctx::Menu, Btn::A, &out, kLabelKeyFirst));
     CHECK(out == key_id(SDL_SCANCODE_E));
     // The number row lands later in the file and still wins: that is the diamond a player can read.
     s.bindings.push_back(Binding{key_id(SDL_SCANCODE_1), Ctx::All, Act::BtnA, Trig::Press, 0});
-    REQUIRE(input_for_button(s, Ctx::Menu, Btn::A, &out, true));
+    REQUIRE(input_for_button(s, Ctx::Menu, Btn::A, &out, kLabelKeyFirst));
     CHECK(out == key_id(SDL_SCANCODE_1));
     // Without the preference the file order decides, so the icon pack path is unchanged.
-    REQUIRE(input_for_button(s, Ctx::Menu, Btn::A, &out, false));
+    REQUIRE(input_for_button(s, Ctx::Menu, Btn::A, &out, kLabelFileOrder));
     CHECK(out == key_id(SDL_SCANCODE_E));
     // A button bound only to the mouse still answers with the mouse.
     s.bindings.clear();
     s.bindings.push_back(Binding{InputId{InKind::Mouse, 3}, Ctx::All, Act::BtnB, Trig::Press, 0});
-    REQUIRE(input_for_button(s, Ctx::Menu, Btn::B, &out, true));
+    REQUIRE(input_for_button(s, Ctx::Menu, Btn::B, &out, kLabelKeyFirst));
     CHECK(out == (InputId{InKind::Mouse, 3}));
     // Nothing bound at all: no label, the game keeps its own icon.
-    CHECK(!input_for_button(s, Ctx::Menu, Btn::X, &out, true));
+    CHECK(!input_for_button(s, Ctx::Menu, Btn::X, &out, kLabelKeyFirst));
 }
 
 NXTEST(confirm_button_default_is_south) {

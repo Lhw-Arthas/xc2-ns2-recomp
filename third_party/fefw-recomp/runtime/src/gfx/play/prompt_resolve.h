@@ -70,11 +70,15 @@ std::string resolve_icon(const ResolveIn& in, Icon icon);
 // Keyboard and mouse: the input that presses this Switch button in the given context, following the bindings of the settings.
 // Looks at actions whose [switch] output is exactly that button (confirm and back before the raw btn_ actions), in the bindings that
 // apply in ctx (a binding of the context beats the `all` layer for the same input), then in the other contexts. False: nothing is bound.
-// prefer_key: answer with the most readable binding rather than the first one in the file. In order: a digit key ("1".."9"), then any
-// other key, then a mouse button or the wheel. A game that draws its own labels wants a short, learnable glyph - and the number row is
-// where a four-button diamond naturally lands on a keyboard - while the file order is whatever the player happened to bind first (the
-// settings page appends). A button bound only to the mouse still answers with it. Default false: the icon pack path is unchanged.
-bool input_for_button(const Settings& s, Ctx ctx, Btn b, InputId* out, bool prefer_key = false);
+// Which binding a prompt should name when a button has several. The file order is whatever the player happened to bind first (the
+// settings page appends), so a label asks for the most readable binding instead:
+//   kLabelFileOrder - the first binding that applies (the icon pack path: unchanged behaviour);
+//   kLabelKeyFirst  - a digit key ("1".."9"), then any other key, then the mouse. The number row is where a four-button diamond
+//                     naturally lands on a keyboard, and a short glyph reads better than "LMB";
+//   kLabelMouseFirst- a mouse button, then the same order as kLabelKeyFirst. For the confirm/cancel pair, where a PC player looks for
+//                     a left and a right mouse button rather than a letter.
+enum LabelPrefer : int { kLabelFileOrder = 0, kLabelKeyFirst = 1, kLabelMouseFirst = 2 };
+bool input_for_button(const Settings& s, Ctx ctx, Btn b, InputId* out, LabelPrefer prefer = kLabelFileOrder);
 
 // The input bound to an action in the given context: the first key that applies, then any other input (mouse, wheel). This is the
 // axis side of input_for_button: a stick or a d-pad is not a button, so a prompt for one has to name the key that drives it.

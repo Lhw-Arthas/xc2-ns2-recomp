@@ -170,7 +170,7 @@ std::string pad_button_name(PromptStyle style, const PadSettings& pad, bool labe
     return pad_name(style, pad, label_abxy, b);
 }
 
-bool input_for_button(const Settings& s, Ctx ctx, Btn b, InputId* out, bool prefer_key) {
+bool input_for_button(const Settings& s, Ctx ctx, Btn b, InputId* out, LabelPrefer prefer) {
     const uint64_t bit = button_bit(b);
     if (!bit) return false;
     // actions that do exactly this button: the named game actions first, the raw btn_ ones last
@@ -195,14 +195,18 @@ bool input_for_button(const Settings& s, Ctx ctx, Btn b, InputId* out, bool pref
                         if (layer == 0 ? bd.ctx != c : bd.ctx == c) continue;
                         const bool key = bd.in.kind == InKind::Key;
                         const bool digit = key && bd.in.code >= SDL_SCANCODE_1 && bd.in.code <= SDL_SCANCODE_9;
-                        if (pass == 0 && !digit) continue;
-                        if (pass == 1 && !key) continue;
+                        // pass 0 is the most wanted kind for this preference, pass 1 the fallback, pass 2 anything.
+                        if (pass == 0) {
+                            if (prefer == kLabelMouseFirst ? bd.in.kind != InKind::Mouse : !digit) continue;
+                        } else if (pass == 1 && !key && !(prefer == kLabelMouseFirst && bd.in.kind == InKind::Mouse)) {
+                            continue;
+                        }
                         *out = bd.in;
                         return true;
                     }
         return false;
     };
-    if (prefer_key && (find(0) || find(1))) return true;
+    if (prefer != kLabelFileOrder && (find(0) || find(1))) return true;
     return find(2);
 }
 

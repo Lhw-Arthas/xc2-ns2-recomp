@@ -1759,7 +1759,9 @@ PromptKeyLabels live_prompt_key_labels() {
         for (int i = 0; i < 12; ++i) {
             st.key_labels[i][0] = 0;
             InputId id;
-            if (!input_for_button(st.settings, Ctx::Menu, kOrder[i], &id, /*prefer_key=*/true)) continue;
+            // Confirm and cancel name the mouse buttons a PC player looks for; the rest name the key that is bound.
+            const LabelPrefer pref = (i < 2) ? kLabelMouseFirst : kLabelKeyFirst;
+            if (!input_for_button(st.settings, Ctx::Menu, kOrder[i], &id, pref)) continue;
             const std::string s = kbm_short_label(id);
             std::snprintf(st.key_labels[i], sizeof st.key_labels[i], "%s", s.c_str());
         }

@@ -98,8 +98,8 @@ Return = btn_a
 Space = btn_b
 Backspace = btn_b
 Escape = btn_b
-# lock-on (R): right click. SDL numbers the buttons 1 left, 2 middle, 3 right, so Mouse3 is the right one.
-Mouse3 = btn_r
+# lock-on (R): F. It used to be the right mouse button, but that button is the natural cancel in a menu (see [bindings.menu] in the
+# settings file), and one button cannot be both without a menu/field context this game did not have.
 # the face buttons on the number row; Q/R page the arts palette (ZL/ZR)
 1 = btn_y
 2 = btn_a
@@ -107,9 +107,9 @@ Mouse3 = btn_r
 4 = btn_x
 Q = btn_zl
 R = btn_zr
-# the shoulders
-F = btn_l
-G = btn_r
+# the shoulders; F is the lock-on above, so the left shoulder sits on G
+G = btn_l
+F = btn_r
 # menu (Tab), map / minus (V); Esc stays cancel (B), which is what people expect. M carries the left-stick click.
 Tab = btn_plus
 V = btn_minus

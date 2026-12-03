@@ -225,7 +225,20 @@ enum GlyphKind {
     kGlyphView,
     kGlyphCreate,
     kGlyphText,   // the keyboard/mouse style: a short key label drawn with the stroke font below
+    kGlyphMouseLeft,   // a mouse with its left button lit (confirm / attack)
+    kGlyphMouseRight,  // ... its right button (cancel)
+    kGlyphMouseMiddle, // ... its wheel (middle click)
 };
+
+// A key label that names a mouse button is drawn as a mouse with that button lit, the way a PC game shows it; everything else uses the
+// stroke font. The labels come from the runtime's kbm_short_label(), which spells them exactly this way.
+GlyphKind glyph_for_label(const char* label) {
+    if (!label) return kGlyphText;
+    if (std::strcmp(label, "LMB") == 0) return kGlyphMouseLeft;
+    if (std::strcmp(label, "RMB") == 0) return kGlyphMouseRight;
+    if (std::strcmp(label, "MMB") == 0) return kGlyphMouseMiddle;
+    return kGlyphText;
+}
 
 // ---- stroke font for keyboard labels: capital letters and digits on a 4 x 6 grid (5 for M/W), y down -----------------------------
 // Polylines separated by '|', points "x,y" separated by spaces, drawn for this purpose (the same shapes the Fortune's Weave prompts
@@ -273,6 +286,21 @@ constexpr StrokeGlyph kStroke[] = {
     {'8', 4, "1,3 0,2 0,1 1,0 3,0 4,1 4,2 3,3 1,3 0,4 0,5 1,6 3,6 4,5 4,4 3,3"},
     {'9', 4, "4,3 1,3 0,2 0,1 1,0 3,0 4,1 4,4 2,6 0.5,6"},
 };
+
+// A mouse, seen from above: body outline, the two buttons split at the top, and the one this prompt names lit. which: 0 left, 1 right,
+// 2 the wheel. Normalized to the badge, same space as the stroke font (y down).
+float sd_mouse(float px, float py, int which) {
+    const float body = sd_round_box(px, py, 0.f, 0.02f, 0.155f, 0.215f, 0.135f);
+    const float ring = std::fabs(body) - 0.030f;          // the body as an outline
+    const float top = -0.195f, split = -0.02f;            // the buttons run from the top edge down to the split
+    float d = ring;
+    d = std::min(d, sd_segment(px, py, 0.f, top + 0.02f, 0.f, split) - 0.020f);        // the split between the buttons
+    d = std::min(d, sd_segment(px, py, -0.155f, split, 0.155f, split) - 0.020f);       // below the buttons
+    const bool in_buttons = (py > top + 0.03f) && (py < split - 0.02f) && (body < -0.045f);
+    const bool in_side = (which == 0) ? (px < -0.02f) : (which == 1) ? (px > 0.02f) : (std::fabs(px) < 0.055f);
+    if (in_buttons && in_side) d = std::min(d, -0.04f);   // lit: solid ink
+    return d;
+}
 
 const StrokeGlyph* stroke_glyph(char c) {
     for (const StrokeGlyph& g : kStroke)
@@ -401,6 +429,9 @@ void render_ui_badge(uint32_t size, bool glow, GlyphKind kind, int slot, const c
     auto eval_glyph = [&](float px, float py) -> float {
         const float gy = is_shoulder ? (py - 0.02f) : py;
         if (kind == kGlyphText) return sd_text(strokes, px, gy);
+        if (kind == kGlyphMouseLeft)   return sd_mouse(px, gy, 0);
+        if (kind == kGlyphMouseRight)  return sd_mouse(px, gy, 1);
+        if (kind == kGlyphMouseMiddle) return sd_mouse(px, gy, 2);
         switch (kind) {
             case kGlyphPsCross:    return sd_ps_cross(px, gy, 0.175f, 0.044f);
             case kGlyphPsCircle:   return sd_ps_circle(px, gy, 0.205f, 0.042f);
@@ -476,6 +507,9 @@ void render_qte_ps_orb(uint32_t size, GlyphKind kind, const char* text, std::vec
 
     auto eval_glyph = [&](float px, float py) -> float {
         if (kind == kGlyphText) return sd_text(strokes, px, py);
+        if (kind == kGlyphMouseLeft)   return sd_mouse(px, py, 0);
+        if (kind == kGlyphMouseRight)  return sd_mouse(px, py, 1);
+        if (kind == kGlyphMouseMiddle) return sd_mouse(px, py, 2);
         switch (kind) {
             case kGlyphPsCross:    return sd_ps_cross(px, py, 0.165f, 0.044f);
             case kGlyphPsCircle:   return sd_ps_circle(px, py, 0.195f, 0.042f);
@@ -569,6 +603,9 @@ void render_qte_push_ps_button(bool pressed, GlyphKind kind, const char* text, s
 
     auto eval_glyph = [&](float gx, float gy) -> float {
         if (kind == kGlyphText) return sd_text(strokes, gx, gy);
+        if (kind == kGlyphMouseLeft)   return sd_mouse(gx, gy, 0);
+        if (kind == kGlyphMouseRight)  return sd_mouse(gx, gy, 1);
+        if (kind == kGlyphMouseMiddle) return sd_mouse(gx, gy, 2);
         switch (kind) {
             case kGlyphPsCross:    return sd_ps_cross(gx, gy, 0.205f, 0.052f);
             case kGlyphPsCircle:   return sd_ps_circle(gx, gy, 0.235f, 0.050f);
@@ -985,7 +1022,7 @@ bool apply_to_texture(PromptState& s, TrackedTex& tex, EffectiveStyle style, boo
                 ok = nxrt::gfx::texture_write_blocks(tex.id, 0, 0, 0, 192, 160, b.data(), b.size());
             } else {
                 std::vector<uint8_t> rgba;
-                render_qte_push_ps_button(pressed, kGlyphText, label, rgba);
+                render_qte_push_ps_button(pressed, glyph_for_label(label), label, rgba);
                 ok = nxrt::gfx::texture_patch_rgba(tex.id, 0, 0, 0, 192, 160, rgba.data(), kPromptBc7Quality);
             }
         } else {
@@ -1041,7 +1078,7 @@ bool apply_to_texture(PromptState& s, TrackedTex& tex, EffectiveStyle style, boo
                     const auto& b = tex.orig_blocks[sw];
                     ok = nxrt::gfx::texture_write_blocks(tex.id, 0, r.x, r.y, r.w, r.h, b.data(), b.size());
                 } else {
-                    render_qte_ps_orb(144, kGlyphText, label, rgba);
+                    render_qte_ps_orb(144, glyph_for_label(label), label, rgba);
                     ok = nxrt::gfx::texture_patch_rgba(tex.id, 0, r.x, r.y, r.w, r.h, rgba.data(), kPromptBc7Quality);
                 }
             } else {
@@ -1106,7 +1143,7 @@ bool apply_to_texture(PromptState& s, TrackedTex& tex, EffectiveStyle style, boo
                 const auto& b = tex.orig_blocks[sw];
                 ok = nxrt::gfx::texture_write_blocks(tex.id, 0, r.x, r.y, r.w, r.h, b.data(), b.size());
             } else {
-                render_ui_badge(cell, glow, kGlyphText, sw, label, rgba);
+                render_ui_badge(cell, glow, glyph_for_label(label), sw, label, rgba);
                 ok = nxrt::gfx::texture_patch_rgba(tex.id, 0, r.x, r.y, r.w, r.h, rgba.data(), kPromptBc7Quality);
             }
         } else {
@@ -1138,7 +1175,7 @@ bool apply_to_texture(PromptState& s, TrackedTex& tex, EffectiveStyle style, boo
                     ok = nxrt::gfx::texture_write_blocks(tex.id, 0, r.x, r.y, r.w, r.h, b.data(), b.size());
                 } else {
                     const bool tall = (slot == 10 || slot == 11);
-                    render_ui_badge(cell, glow, kGlyphText, slot, label, rgba);
+                    render_ui_badge(cell, glow, glyph_for_label(label), slot, label, rgba);
                     ok = nxrt::gfx::texture_patch_rgba(tex.id, 0, r.x, r.y, r.w, r.h, rgba.data(), kPromptBc7Quality);
                 }
             } else {
@@ -1172,7 +1209,7 @@ bool apply_to_texture(PromptState& s, TrackedTex& tex, EffectiveStyle style, boo
                 if (!nxrt::gfx::texture_write_blocks(tex.id, 0, r.x, r.y, r.w, r.h, b.data(), b.size())) return false;
                 continue;
             }
-            render_ui_badge(cell, glow, kGlyphText, slot, label, rgba);
+            render_ui_badge(cell, glow, glyph_for_label(label), slot, label, rgba);
             if (!nxrt::gfx::texture_patch_rgba(tex.id, 0, r.x, r.y, r.w, r.h, rgba.data(), kPromptBc7Quality)) return false;
         }
     }

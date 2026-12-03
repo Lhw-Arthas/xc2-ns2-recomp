@@ -412,6 +412,10 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
   - `runtime/src/gfx/play/prompt_resolve.{h,cpp}`: `input_for_act()` answers the input bound to an action (a key first, then the mouse), which is what a prompt for an axis needs - `input_for_button()` only knows buttons, and a stick or a d-pad has none.
   - `runtime/include/nxrt/play.h`, `runtime/src/gfx/play/play.cpp`: `PromptKeyLabels::label` grows to sixteen entries. 12..15 are the axis prompts, written as one character per side ("AD", "JL", "ZC"): the left stick's horizontal pair, the right stick's, the d-pad's horizontal pair and its vertical pair.
 
+- **2026-12-03 (which binding a prompt names, and mouse glyphs):**
+  - `runtime/src/gfx/play/prompt_resolve.{h,cpp}`: `input_for_button()` takes a `LabelPrefer` instead of `prefer_key`: file order (the icon pack path, unchanged), key first (a digit key, then any key, then the mouse), or mouse first (a mouse button, then the same). The confirm/cancel pair uses mouse first, because a PC player looks for a left and a right mouse button there rather than a letter.
+  - `runtime/src/gfx/play/play.cpp`: slots A and B ask with `kLabelMouseFirst`; the rest keep `kLabelKeyFirst`.
+
 - **2026-12-03 (external binding context for a game without a frame hook):**
   - `runtime/include/nxrt/play.h`, `runtime/src/gfx/play/play.cpp`: `set_external_context(int)` / `external_context()`. Play mode normally picks the binding context once per frame from `GamePlay::frame_update`, a hook a game without a per-frame site does not have; such a game can now report it itself once per rendered frame. Nothing else changes: a binding of the given context applies, an `all` binding still applies unless the same input has a binding of that context.
 
