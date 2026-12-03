@@ -2,8 +2,12 @@
 // Texture rectangle patch (nxrt/tex_patch.h): each level the rectangle covers is untiled, the rectangle's blocks are replaced, the level is
 // tiled back into the game's storage and the texture is marked CPU-written (the registry's normal path to a re-upload).
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
+#include <string>
+#include <system_error>
 #include <vector>
 
 #include <nxrt/tex_patch.h>
@@ -195,6 +199,42 @@ Ref<Texture> texture_by_id(uint32_t id) {
 }
 
 }  // namespace
+
+int texture_dump_small(const char* dir, uint32_t max_dim) {
+    if (!dir || !*dir) return 0;
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) return 0;
+    auto pred = [](const Texture& t, void* u) {
+        const uint32_t max = *static_cast<const uint32_t*>(u);
+        const uint32_t w = static_cast<uint32_t>(t.b.width), h = static_cast<uint32_t>(t.b.height);
+        return block4(t) && w <= max && h <= max && w >= 8 && h >= 8 && t.storage_size > 0 && t.mem;
+    };
+    int n = 0;
+    std::string manifest;
+    for (const Ref<Texture>& r : nvn::be::texture_registry_collect(pred, &max_dim)) {
+        const Texture* t = r.get();
+        char name[96];
+        std::snprintf(name, sizeof name, "%s/tex_%u_%ux%u_f%x.bin", dir, t->id, static_cast<uint32_t>(t->b.width),
+                      static_cast<uint32_t>(t->b.height), static_cast<unsigned>(t->fmt ? t->fmt->nvn : 0));
+        FILE* f = std::fopen(name, "wb");
+        if (!f) continue;
+        std::fwrite(t->mem, 1, static_cast<size_t>(t->storage_size), f);
+        std::fclose(f);
+        char line[160];
+        std::snprintf(line, sizeof line, "%s;%u;%u;%x;%llu\n", name, static_cast<uint32_t>(t->b.width),
+                      static_cast<uint32_t>(t->b.height), static_cast<unsigned>(t->fmt ? t->fmt->nvn : 0),
+                      static_cast<unsigned long long>(t->storage_size));
+        manifest += line;
+        ++n;
+    }
+    const std::string mp = std::string(dir) + "/manifest.txt";
+    if (FILE* f = std::fopen(mp.c_str(), "wb")) {
+        std::fwrite(manifest.data(), 1, manifest.size(), f);
+        std::fclose(f);
+    }
+    return n;
+}
 
 std::vector<uint32_t> texture_find_by_content(const TexContentMatch& m, const std::vector<uint32_t>* skip) {
     struct Want { const TexContentMatch* m; const std::vector<uint32_t>* skip; } want{&m, skip};

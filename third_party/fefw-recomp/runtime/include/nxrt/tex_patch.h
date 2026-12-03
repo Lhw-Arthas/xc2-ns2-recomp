@@ -43,6 +43,11 @@ struct Bc7Match {
 // Returns how many were written. Reads the storage of every texture of that size and format not checked before: call it now and then.
 int texture_patch_bc7_matching(const Bc7Match& m, const uint8_t* rgba, std::vector<uint32_t>* checked);
 
+// Writes the raw tiled storage of every live texture whose width and height are both <= max_dim into `dir` as
+// tex_<id>_<w>x<h>_<format>.bin (plus a manifest.txt). For working out which of the game's many small textures a prompt is drawn
+// from: the bytes are exactly what the tile decoder expects, so they can be decoded offline. Returns how many were written.
+int texture_dump_small(const char* dir, uint32_t max_dim);
+
 // The BC7 blocks of a whole level (layer 0, row-major, 16 bytes each) and its size in texels (multiples of 4). Debug dumps.
 bool texture_read_bc7_level(const void* guest, uint32_t level, std::vector<uint8_t>* blocks, uint32_t* width, uint32_t* height);
 

@@ -761,6 +761,7 @@ struct PromptState {
     std::vector<uint8_t> push_orig[kPushSlotCount];    // snapshotted linear 192x160 BC3 blocks for lossless Switch restore & Xbox swap
     std::vector<uint8_t> push_ps_ab[4];                // cached PlayStation 3D mash blocks: 0=Circle_up, 1=Circle_down, 2=Cross_up, 3=Cross_down
     std::vector<TrackedTex> tracked;
+    bool dumped_small = false;   // XC2_PROMPT_PROBE_DUMP=1: the small textures were written out once
     // The key labels of the bindings, refreshed only when the play layer says they moved (its epoch is a lock-free atomic, so the
     // common frame costs one load and never takes the play layer's lock).
     nxrt::play::PromptKeyLabels key_labels;
@@ -922,6 +923,10 @@ const char* style_name(EffectiveStyle s) {
     }
 }
 
+// XC2_PROMPT_PROBE=1: paint the cell index into every cell of the two UI atlases, so a screenshot of a prompt that still shows
+// the game's own icon says which cell it comes from - and whether it comes from these atlases at all. Diagnostic only.
+const bool g_probe = std::getenv("XC2_PROMPT_PROBE") != nullptr;
+
 bool apply_to_texture(PromptState& s, TrackedTex& tex, EffectiveStyle style, bool swap_ab, const char (*labels)[16], uint64_t epoch) {
     // The keyboard labels follow the bindings, so they are part of what a tracked texture has to be up to date with; a rebind has to
     // repaint every cell even though the style did not change.
@@ -1053,6 +1058,23 @@ bool apply_to_texture(PromptState& s, TrackedTex& tex, EffectiveStyle style, boo
     const uint32_t cell = glow ? 64u : 48u;
     const auto rects = ui_rects(cell);
     if (tex.orig_blocks.size() != kUiTotalSlots) return false;
+
+    if (g_probe) {
+        std::vector<uint8_t> rgba;
+        char text[8];
+        for (int i = 0; i < 32; ++i) {
+            const uint32_t cx = static_cast<uint32_t>(i % 8) * cell, cy = static_cast<uint32_t>(i / 8) * cell;
+            std::snprintf(text, sizeof text, "%d", i);
+            render_ui_badge(cell, false, kGlyphText, 0, text, rgba);
+            if (!nxrt::gfx::texture_patch_rgba(tex.id, 0, cx, cy, cell, cell, rgba.data(), kPromptBc7Quality)) return false;
+        }
+        tex.applied_style = style;
+        tex.applied_swap_ab = swap_ab;
+        tex.applied_epoch = epoch;
+        ++g_paints;
+        NXLOG_I(kTag, "probe: painted cell indices into %s (tex %u)", s.sigs[tex.kind].path, tex.id);
+        return true;
+    }
 
     std::vector<uint8_t> rgba;
     // 1) Face buttons A(0), B(1), X(2), Y(3). When only battle state flipped, touch ONLY slots 0 & 1 (zero re-encode!).
@@ -1255,6 +1277,15 @@ void tick() {
                 confirm_east ? "east" : "south",
                 raw_is_battle ? 1 : 0, weapon_drawn,
                 pcfg.prompt_style, g_pad_kind.load(std::memory_order_relaxed));
+    }
+
+    // XC2_PROMPT_PROBE_DUMP=1: once the atlases are live, write every small texture the game has uploaded to work/prompt_probe so the
+    // one a still-unreplaced prompt is drawn from can be identified offline.
+    static const bool probe_dump = std::getenv("XC2_PROMPT_PROBE_DUMP") != nullptr;
+    if (probe_dump && !s.dumped_small && s.tracked.size() >= 2) {
+        s.dumped_small = true;
+        const int n = nxrt::gfx::texture_dump_small("work/prompt_probe", 160);
+        NXLOG_I(kTag, "probe: wrote %d small texture(s) to work/prompt_probe", n);
     }
 
     // One line the first time the keyboard style shows (and whenever the bindings change), so a session log says which key each
