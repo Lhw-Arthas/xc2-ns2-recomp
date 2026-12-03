@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -36,6 +37,7 @@ enum EffectiveStyle : int {
     kStyleSwitch = 0,
     kStyleXbox = 1,
     kStylePlayStation = 2,
+    kStyleKeyboard = 3,   // keyboard/mouse: every badge shows the key bound to that Switch button (issue #134)
 };
 
 // Switch slot index (0=A/East, 1=B/South, 2=X/North, 3=Y/West) -> corresponding Xbox glyph index in Switch atlas.
@@ -215,10 +217,107 @@ enum GlyphKind {
     kGlyphMenu,
     kGlyphView,
     kGlyphCreate,
+    kGlyphText,   // the keyboard/mouse style: a short key label drawn with the stroke font below
 };
 
-// Render an icon cell matching XC2's button.wilay (glow=true, 64x64) or font_icon.wilay (glow=false, 48x48).
-void render_ui_badge(uint32_t size, bool glow, GlyphKind kind, bool tall_trigger, std::vector<uint8_t>& out) {
+// ---- stroke font for keyboard labels: capital letters and digits on a 4 x 6 grid (5 for M/W), y down -----------------------------
+// Polylines separated by '|', points "x,y" separated by spaces, drawn for this purpose (the same shapes the Fortune's Weave prompts
+// use). Only what a key label can contain, so a badge never has to fall back to a box.
+struct StrokeGlyph {
+    char c;
+    float w;
+    const char* path;
+};
+constexpr StrokeGlyph kStroke[] = {
+    {'A', 4, "0,6 2,0 4,6|0.7,4 3.3,4"},
+    {'B', 4, "0,3 3,3 4,4 4,5 3,6 0,6 0,0 3,0 4,1 4,2 3,3"},
+    {'C', 4, "4,1 3,0 1,0 0,1 0,5 1,6 3,6 4,5"},
+    {'D', 4, "0,0 0,6 2.4,6 4,4.4 4,1.6 2.4,0 0,0"},
+    {'E', 4, "4,0 0,0 0,6 4,6|0,3 3,3"},
+    {'F', 4, "4,0 0,0 0,6|0,3 3,3"},
+    {'G', 4, "4,1 3,0 1,0 0,1 0,5 1,6 3,6 4,5 4,3.2 2.2,3.2"},
+    {'H', 4, "0,0 0,6|4,0 4,6|0,3 4,3"},
+    {'I', 2, "1,0 1,6|0,0 2,0|0,6 2,6"},
+    {'J', 4, "4,0 4,5 3,6 1,6 0,5"},
+    {'K', 4, "0,0 0,6|4,0 0,4|1.4,2.9 4,6"},
+    {'L', 4, "0,0 0,6 4,6"},
+    {'M', 5, "0,6 0,0 2.5,3.5 5,0 5,6"},
+    {'N', 4, "0,6 0,0 4,6 4,0"},
+    {'O', 4, "1,0 3,0 4,1 4,5 3,6 1,6 0,5 0,1 1,0"},
+    {'P', 4, "0,6 0,0 3,0 4,1 4,2 3,3 0,3"},
+    {'Q', 4, "1,0 3,0 4,1 4,5 3,6 1,6 0,5 0,1 1,0|2.6,4.6 4,6"},
+    {'R', 4, "0,6 0,0 3,0 4,1 4,2 3,3 0,3|2,3 4,6"},
+    {'S', 4, "4,1 3,0 1,0 0,1 0,2 1,3 3,3 4,4 4,5 3,6 1,6 0,5"},
+    {'T', 4, "0,0 4,0|2,0 2,6"},
+    {'U', 4, "0,0 0,5 1,6 3,6 4,5 4,0"},
+    {'V', 4, "0,0 2,6 4,0"},
+    {'W', 5, "0,0 1.2,6 2.5,2.5 3.8,6 5,0"},
+    {'X', 4, "0,0 4,6|4,0 0,6"},
+    {'Y', 4, "0,0 2,3 4,0|2,3 2,6"},
+    {'Z', 4, "0,0 4,0 0,6 4,6"},
+    {'0', 4, "1,0 3,0 4,1 4,5 3,6 1,6 0,5 0,1 1,0"},
+    {'1', 3, "0.5,1 1.5,0 1.5,6|0,6 3,6"},
+    {'2', 4, "0,1 1,0 3,0 4,1 4,2 0,6 4,6"},
+    {'3', 4, "0,1 1,0 3,0 4,1 4,2 3,3 1.5,3|3,3 4,4 4,5 3,6 1,6 0,5"},
+    {'4', 4, "3,6 3,0 0,4 4,4"},
+    {'5', 4, "4,0 0,0 0,3 3,3 4,4 4,5 3,6 0,6"},
+    {'6', 4, "3.5,0 2,0 0,2 0,5 1,6 3,6 4,5 4,4 3,3 0,3"},
+    {'7', 4, "0,0 4,0 1.5,6"},
+    {'8', 4, "1,3 0,2 0,1 1,0 3,0 4,1 4,2 3,3 1,3 0,4 0,5 1,6 3,6 4,5 4,4 3,3"},
+    {'9', 4, "4,3 1,3 0,2 0,1 1,0 3,0 4,1 4,4 2,6 0.5,6"},
+};
+
+const StrokeGlyph* stroke_glyph(char c) {
+    for (const StrokeGlyph& g : kStroke)
+        if (g.c == c) return &g;
+    return nullptr;
+}
+
+// Distance from (px, py) to the strokes of `text`, centred on the origin and scaled to fit maxw x maxh (normalized units, y down).
+// 1e9 when nothing in the text can be drawn, which reads as "no ink".
+float sd_text(const char* text, float px, float py, float maxw, float maxh) {
+    if (!text || !*text) return 1e9f;
+    constexpr float kGap = 1.5f, kH = 6.f, kWeight = 0.72f;   // stroke half-width in grid units (1.4 px at a 48 px cell)
+    constexpr float kThick = 2.f * kWeight;
+    float units = 0.f;
+    int n = 0;
+    for (const char* p = text; *p; ++p)
+        if (const StrokeGlyph* g = stroke_glyph(*p)) { units += g->w; ++n; }
+    if (!n) return 1e9f;
+    units += kGap * static_cast<float>(n - 1);
+    const float s = std::min(maxw / (units + kThick), maxh / (kH + kThick));
+    float x = -0.5f * units * s;
+    const float y0 = -0.5f * kH * s;
+    float d = 1e9f;
+    for (const char* p = text; *p; ++p) {
+        const StrokeGlyph* g = stroke_glyph(*p);
+        if (!g) continue;
+        const char* q = g->path;
+        float ax = 0.f, ay = 0.f;
+        bool have = false;
+        while (*q) {
+            if (*q == '|') { have = false; ++q; continue; }
+            if (*q == ' ') { ++q; continue; }
+            char* e = nullptr;
+            const float gx = std::strtof(q, &e);
+            q = e + 1;   // the comma
+            const float gy = std::strtof(q, &e);
+            q = e;
+            const float qx = x + gx * s, qy = y0 + gy * s;
+            if (have) d = std::min(d, sd_segment(px, py, ax, ay, qx, qy) - kWeight * s);
+            ax = qx;
+            ay = qy;
+            have = true;
+        }
+        x += (g->w + kGap) * s;
+    }
+    return d;
+}
+
+// Render an icon cell matching XC2's button.wilay (glow=true, 64x64) or font_icon.wilay (glow=false, 48x48). `slot` is the cell of
+// ui_rects() the badge goes into, which decides its silhouette; `text` is the key label when kind == kGlyphText (keyboard/mouse
+// style) and ignored otherwise.
+void render_ui_badge(uint32_t size, bool glow, GlyphKind kind, int slot, const char* text, std::vector<uint8_t>& out) {
     out.assign(static_cast<size_t>(size) * size * 4, 0);
     const float aa = 1.15f / static_cast<float>(size);
 
@@ -233,9 +332,11 @@ void render_ui_badge(uint32_t size, bool glow, GlyphKind kind, bool tall_trigger
     if (kind == kGlyphPsTriangle) ink = glow ? RGBA{0.14f, 0.68f, 0.48f, 1.0f} : RGBA{0.14f, 0.62f, 0.44f, 1.0f};
     if (kind == kGlyphPsSquare)   ink = glow ? RGBA{0.80f, 0.36f, 0.68f, 1.0f} : RGBA{0.74f, 0.32f, 0.62f, 1.0f};
 
-    const bool is_shoulder = (kind == kGlyphLB || kind == kGlyphRB || kind == kGlyphLT || kind == kGlyphRT ||
-                              kind == kGlyphL1 || kind == kGlyphR1 || kind == kGlyphL2 || kind == kGlyphR2);
-    const bool is_left = (kind == kGlyphLB || kind == kGlyphLT || kind == kGlyphL1 || kind == kGlyphL2);
+    // The silhouette comes from the cell, not from the glyph: 0..3 are the face buttons, 4/5 the small +/- discs, 6..11 the tab-shaped
+    // shoulder badges (ZL/ZR taller than L/R). Keyboard labels have to keep that shape, so it cannot follow the glyph kind.
+    const bool is_shoulder = (slot >= 6 && slot <= 11);
+    const bool is_left = (slot == 6 || slot == 8 || slot == 10);
+    const bool tall_trigger = (slot == 10 || slot == 11);
 
     auto eval_shape = [&](float px, float py) -> float {
         if (is_shoulder) return sd_shoulder_badge(px, py, is_left, tall_trigger);
@@ -244,6 +345,7 @@ void render_ui_badge(uint32_t size, bool glow, GlyphKind kind, bool tall_trigger
 
     auto eval_glyph = [&](float px, float py) -> float {
         const float gy = is_shoulder ? (py - 0.02f) : py;
+        if (kind == kGlyphText) return sd_text(text, px, gy, is_shoulder ? 0.52f : 0.62f, is_shoulder ? 0.26f : 0.34f);
         switch (kind) {
             case kGlyphPsCross:    return sd_ps_cross(px, gy, 0.175f, 0.044f);
             case kGlyphPsCircle:   return sd_ps_circle(px, gy, 0.205f, 0.042f);
@@ -311,11 +413,12 @@ void render_ui_badge(uint32_t size, bool glow, GlyphKind kind, bool tall_trigger
 }
 
 // Render a 144x144 glossy cyan XC2 QTE button orb (mnu032_button_icon.wilay) with PlayStation symbol.
-void render_qte_ps_orb(uint32_t size, GlyphKind kind, std::vector<uint8_t>& out) {
+void render_qte_ps_orb(uint32_t size, GlyphKind kind, const char* text, std::vector<uint8_t>& out) {
     out.assign(static_cast<size_t>(size) * size * 4, 0);
     const float aa = 1.15f / static_cast<float>(size);
 
     auto eval_glyph = [&](float px, float py) -> float {
+        if (kind == kGlyphText) return sd_text(text, px, py, 0.46f, 0.30f);
         switch (kind) {
             case kGlyphPsCross:    return sd_ps_cross(px, py, 0.165f, 0.044f);
             case kGlyphPsCircle:   return sd_ps_circle(px, py, 0.195f, 0.042f);
@@ -395,7 +498,7 @@ void render_qte_ps_orb(uint32_t size, GlyphKind kind, std::vector<uint8_t>& out)
 
 // Render a 192x160 3D glossy cyan mash-QTE button (mnu032_button_push_main.wilay) with PlayStation symbol.
 // Matches the exact pixel bbox of XC2's native sprites: up=(43,29..153,107), pressed=(43,38..153,107).
-void render_qte_push_ps_button(bool pressed, GlyphKind kind, std::vector<uint8_t>& out) {
+void render_qte_push_ps_button(bool pressed, GlyphKind kind, const char* text, std::vector<uint8_t>& out) {
     constexpr uint32_t W = 192, H = 160;
     out.assign(static_cast<size_t>(W) * H * 4, 0);
     const float cx = 98.0f;
@@ -406,6 +509,7 @@ void render_qte_push_ps_button(bool pressed, GlyphKind kind, std::vector<uint8_t
     const float aa = 0.025f;
 
     auto eval_glyph = [&](float gx, float gy) -> float {
+        if (kind == kGlyphText) return sd_text(text, gx, gy, 0.62f, 0.44f);
         switch (kind) {
             case kGlyphPsCross:    return sd_ps_cross(gx, gy, 0.205f, 0.052f);
             case kGlyphPsCircle:   return sd_ps_circle(gx, gy, 0.235f, 0.050f);
@@ -555,6 +659,7 @@ struct TrackedTex {
     int push_slot = -1;  // 0..7 when kind == kAtlasPush
     int applied_style = kStyleSwitch;
     bool applied_swap_ab = false;
+    uint64_t applied_epoch = 0;   // the bindings the keyboard labels were drawn for (kStyleKeyboard only)
     // Original Switch compressed blocks per slot (12 for button/font_icon, 4 for QTE, unused for kAtlasPush which uses shared push_orig).
     std::vector<std::vector<uint8_t>> orig_blocks;
     // Cached encoded PlayStation Circle(0) and Cross(1) blocks for instant (<0.2 ms) zero-reencode battle entry/exit swap.
@@ -730,13 +835,20 @@ const char* style_name(EffectiveStyle s) {
     switch (s) {
         case kStyleXbox:        return "Xbox";
         case kStylePlayStation: return "PlayStation";
+        case kStyleKeyboard:    return "Keyboard";
         default:                return "Switch";
     }
 }
 
-bool apply_to_texture(PromptState& s, TrackedTex& tex, EffectiveStyle style, bool swap_ab) {
-    if (tex.applied_style == style && tex.applied_swap_ab == swap_ab) return true;
-    const bool ab_only = (tex.applied_style == style && tex.applied_swap_ab != swap_ab);
+bool apply_to_texture(PromptState& s, TrackedTex& tex, EffectiveStyle style, bool swap_ab, const char (*labels)[16], uint64_t epoch) {
+    // The keyboard labels follow the bindings, so they are part of what a tracked texture has to be up to date with; a rebind has to
+    // repaint every cell even though the style did not change.
+    const bool keyboard = (style == kStyleKeyboard);
+    const bool same_epoch = !keyboard || tex.applied_epoch == epoch;
+    // The keyboard labels name a key, not a diamond position, so a battle entry/exit A/B swap leaves them untouched: no repaint.
+    const bool same_swap = keyboard || tex.applied_swap_ab == swap_ab;
+    if (tex.applied_style == style && same_swap && same_epoch) return true;
+    const bool ab_only = !keyboard && tex.applied_style == style && tex.applied_swap_ab != swap_ab;
 
     if (tex.kind == kAtlasPush) {
         if (tex.push_slot < 0 || tex.push_slot >= kPushSlotCount) return false;
@@ -756,6 +868,18 @@ bool apply_to_texture(PromptState& s, TrackedTex& tex, EffectiveStyle style, boo
             const auto& b = s.push_orig[src_slot];
             if (b.empty()) return true;
             ok = nxrt::gfx::texture_write_blocks(tex.id, 0, 0, 0, 192, 160, b.data(), b.size());
+        } else if (keyboard) {
+            const char* label = labels ? labels[sw] : "";
+            if (!label || !*label) {
+                // Nothing is bound to that button: the game's own icon is the honest answer.
+                const auto& b = s.push_orig[tex.push_slot];
+                if (b.empty()) return true;
+                ok = nxrt::gfx::texture_write_blocks(tex.id, 0, 0, 0, 192, 160, b.data(), b.size());
+            } else {
+                std::vector<uint8_t> rgba;
+                render_qte_push_ps_button(pressed, kGlyphText, label, rgba);
+                ok = nxrt::gfx::texture_patch_rgba(tex.id, 0, 0, 0, 192, 160, rgba.data());
+            }
         } else {
             const int eff_sw = (swap_ab && sw < 2) ? (1 - sw) : sw;
             if (eff_sw < 2) {
@@ -765,19 +889,20 @@ bool apply_to_texture(PromptState& s, TrackedTex& tex, EffectiveStyle style, boo
                     ok = nxrt::gfx::texture_write_blocks(tex.id, 0, 0, 0, 192, 160, b.data(), b.size());
                 } else {
                     std::vector<uint8_t> rgba;
-                    render_qte_push_ps_button(pressed, ps_glyph_for_sw(eff_sw), rgba);
+                    render_qte_push_ps_button(pressed, ps_glyph_for_sw(eff_sw), nullptr, rgba);
                     ok = nxrt::gfx::texture_patch_rgba(tex.id, 0, 0, 0, 192, 160, rgba.data());
                     if (ok) nxrt::gfx::texture_read_blocks(tex.id, 0, 0, 0, 192, 160, &s.push_ps_ab[cache_idx]);
                 }
             } else {
                 std::vector<uint8_t> rgba;
-                render_qte_push_ps_button(pressed, ps_glyph_for_sw(eff_sw), rgba);
+                render_qte_push_ps_button(pressed, ps_glyph_for_sw(eff_sw), nullptr, rgba);
                 ok = nxrt::gfx::texture_patch_rgba(tex.id, 0, 0, 0, 192, 160, rgba.data());
             }
         }
         if (!ok) return false;
         tex.applied_style = style;
         tex.applied_swap_ab = swap_ab;
+        tex.applied_epoch = epoch;
         if (!ab_only) {
             NXLOG_I(kTag, "patched /menu/image/mnu032_button_push_main.wilay[%d] (tex %u) -> %s",
                     tex.push_slot + 2, tex.id, style_name(style));
@@ -801,13 +926,22 @@ bool apply_to_texture(PromptState& s, TrackedTex& tex, EffectiveStyle style, boo
             } else if (style == kStyleXbox) {
                 const auto& b = tex.orig_blocks[xbox_src_for_sw(sw, swap_ab)];
                 ok = nxrt::gfx::texture_write_blocks(tex.id, 0, r.x, r.y, r.w, r.h, b.data(), b.size());
+            } else if (keyboard) {
+                const char* label = labels ? labels[sw] : "";
+                if (!label || !*label) {
+                    const auto& b = tex.orig_blocks[sw];
+                    ok = nxrt::gfx::texture_write_blocks(tex.id, 0, r.x, r.y, r.w, r.h, b.data(), b.size());
+                } else {
+                    render_qte_ps_orb(144, kGlyphText, label, rgba);
+                    ok = nxrt::gfx::texture_patch_rgba(tex.id, 0, r.x, r.y, r.w, r.h, rgba.data());
+                }
             } else {
                 const int eff_sw = (swap_ab && sw < 2) ? (1 - sw) : sw;
                 if (eff_sw < 2 && !tex.ps_ab_blocks[eff_sw].empty()) {
                     const auto& b = tex.ps_ab_blocks[eff_sw];
                     ok = nxrt::gfx::texture_write_blocks(tex.id, 0, r.x, r.y, r.w, r.h, b.data(), b.size());
                 } else {
-                    render_qte_ps_orb(144, ps_glyph_for_sw(eff_sw), rgba);
+                    render_qte_ps_orb(144, ps_glyph_for_sw(eff_sw), nullptr, rgba);
                     ok = nxrt::gfx::texture_patch_rgba(tex.id, 0, r.x, r.y, r.w, r.h, rgba.data());
                     if (ok && eff_sw < 2) nxrt::gfx::texture_read_blocks(tex.id, 0, r.x, r.y, r.w, r.h, &tex.ps_ab_blocks[eff_sw]);
                 }
@@ -838,13 +972,22 @@ bool apply_to_texture(PromptState& s, TrackedTex& tex, EffectiveStyle style, boo
         } else if (style == kStyleXbox) {
             const auto& b = tex.orig_blocks[xbox_src_for_sw(sw, swap_ab)];
             ok = nxrt::gfx::texture_write_blocks(tex.id, 0, r.x, r.y, r.w, r.h, b.data(), b.size());
+        } else if (keyboard) {
+            const char* label = labels ? labels[sw] : "";
+            if (!label || !*label) {
+                const auto& b = tex.orig_blocks[sw];
+                ok = nxrt::gfx::texture_write_blocks(tex.id, 0, r.x, r.y, r.w, r.h, b.data(), b.size());
+            } else {
+                render_ui_badge(cell, glow, kGlyphText, sw, label, rgba);
+                ok = nxrt::gfx::texture_patch_rgba(tex.id, 0, r.x, r.y, r.w, r.h, rgba.data());
+            }
         } else {
             const int eff_sw = (swap_ab && sw < 2) ? (1 - sw) : sw;
             if (eff_sw < 2 && !tex.ps_ab_blocks[eff_sw].empty()) {
                 const auto& b = tex.ps_ab_blocks[eff_sw];
                 ok = nxrt::gfx::texture_write_blocks(tex.id, 0, r.x, r.y, r.w, r.h, b.data(), b.size());
             } else {
-                render_ui_badge(cell, glow, ps_glyph_for_sw(eff_sw), false, rgba);
+                render_ui_badge(cell, glow, ps_glyph_for_sw(eff_sw), sw, nullptr, rgba);
                 ok = nxrt::gfx::texture_patch_rgba(tex.id, 0, r.x, r.y, r.w, r.h, rgba.data());
                 if (ok && eff_sw < 2) nxrt::gfx::texture_read_blocks(tex.id, 0, r.x, r.y, r.w, r.h, &tex.ps_ab_blocks[eff_sw]);
             }
@@ -860,6 +1003,16 @@ bool apply_to_texture(PromptState& s, TrackedTex& tex, EffectiveStyle style, boo
             if (style == kStyleSwitch) {
                 const auto& b = tex.orig_blocks[slot];
                 ok = nxrt::gfx::texture_write_blocks(tex.id, 0, r.x, r.y, r.w, r.h, b.data(), b.size());
+            } else if (keyboard) {
+                const char* label = labels ? labels[slot] : "";
+                if (!label || !*label) {
+                    const auto& b = tex.orig_blocks[slot];
+                    ok = nxrt::gfx::texture_write_blocks(tex.id, 0, r.x, r.y, r.w, r.h, b.data(), b.size());
+                } else {
+                    const bool tall = (slot == 10 || slot == 11);
+                    render_ui_badge(cell, glow, kGlyphText, slot, label, rgba);
+                    ok = nxrt::gfx::texture_patch_rgba(tex.id, 0, r.x, r.y, r.w, r.h, rgba.data());
+                }
             } else {
                 const bool xbox = (style == kStyleXbox);
                 GlyphKind gk = kGlyphMenu;
@@ -874,7 +1027,7 @@ bool apply_to_texture(PromptState& s, TrackedTex& tex, EffectiveStyle style, boo
                     case 9:
                     case 11: gk = xbox ? kGlyphRT : kGlyphR2; break;
                 }
-                render_ui_badge(cell, glow, gk, tall, rgba);
+                render_ui_badge(cell, glow, gk, slot, nullptr, rgba);
                 ok = nxrt::gfx::texture_patch_rgba(tex.id, 0, r.x, r.y, r.w, r.h, rgba.data());
             }
             if (!ok) return false;
@@ -883,6 +1036,7 @@ bool apply_to_texture(PromptState& s, TrackedTex& tex, EffectiveStyle style, boo
 
     tex.applied_style = style;
     tex.applied_swap_ab = swap_ab;
+    tex.applied_epoch = epoch;
     if (!ab_only) NXLOG_I(kTag, "patched %s (tex %u) -> %s", path, tex.id, style_name(style));
     return true;
 }
@@ -914,13 +1068,17 @@ bool snapshot_original(PromptState& s, TrackedTex& tex) {
     return true;
 }
 
-EffectiveStyle resolve_effective_style(int req_style, int pad_kind, bool label_abxy) {
+EffectiveStyle resolve_effective_style(int req_style, int pad_kind, bool label_abxy, int last_device) {
     switch (req_style) {
         case kPromptSwitch:      return kStyleSwitch;
         case kPromptXbox:        return kStyleXbox;
         case kPromptPlayStation: return kStylePlayStation;
+        case kPromptKeyboard:    return kStyleKeyboard;
         case kPromptAuto:
         default:
+            // Auto follows the device used last, the runtime's rule for the other titles: keys once the keyboard or the mouse was
+            // used, the pad's own layout otherwise. Before any input the connected pad decides, which is what this did before.
+            if (last_device == 1) return kStyleKeyboard;
             if (pad_kind == 2) return kStylePlayStation;
             if (pad_kind == 3) return label_abxy ? kStyleXbox : kStyleSwitch;
             if (pad_kind == 1 || pad_kind == 0) return kStyleXbox;
@@ -955,7 +1113,11 @@ void tick() {
     ensure_sigs(s);
 
     const nxrt::play::LivePadConfig pcfg = nxrt::play::live_pad_config();
-    const EffectiveStyle style = resolve_effective_style(pcfg.prompt_style, g_pad_kind.load(std::memory_order_relaxed), pcfg.label_abxy);
+    const EffectiveStyle style =
+        resolve_effective_style(pcfg.prompt_style, g_pad_kind.load(std::memory_order_relaxed), pcfg.label_abxy, pcfg.last_device);
+    // The keyboard labels only change with the bindings; the play layer recomputes them on that epoch, so this is a copy in the
+    // common case. Fetched before the scan so a texture tracked this frame is painted with the current bindings.
+    const nxrt::play::PromptKeyLabels key_labels = nxrt::play::live_prompt_key_labels();
     bool raw_is_battle = false;
     int weapon_drawn = -1;
     const bool in_battle_stance = read_in_battle_stance(raw_is_battle, weapon_drawn);
@@ -978,6 +1140,17 @@ void tick() {
                 confirm_east ? "east" : "south",
                 raw_is_battle ? 1 : 0, weapon_drawn,
                 pcfg.prompt_style, g_pad_kind.load(std::memory_order_relaxed));
+    }
+
+    // One line the first time the keyboard style shows (and whenever the bindings change), so a session log says which key each
+    // badge will carry without a screenshot.
+    static uint64_t said_labels_epoch = ~0ull;
+    if (style == kStyleKeyboard && (style_changed || said_labels_epoch != key_labels.epoch)) {
+        said_labels_epoch = key_labels.epoch;
+        NXLOG_I(kTag, "keyboard labels: A=%s B=%s X=%s Y=%s -=%s +=%s L=%s R=%s ZL=%s ZR=%s",
+                key_labels.label[0], key_labels.label[1], key_labels.label[2], key_labels.label[3],
+                key_labels.label[4], key_labels.label[5], key_labels.label[6], key_labels.label[7],
+                key_labels.label[8], key_labels.label[9]);
     }
 
     // Periodically scan for newly created prompt atlas textures (e.g. QTE atlases loaded on entering battle).
@@ -1038,7 +1211,7 @@ void tick() {
 
     // Apply current style & battle-aware A/B mode to every tracked texture (drop any texture destroyed by the game).
     for (size_t i = 0; i < s.tracked.size();) {
-        if (!apply_to_texture(s, s.tracked[i], style, swap_ab)) {
+        if (!apply_to_texture(s, s.tracked[i], style, swap_ab, key_labels.label, key_labels.epoch)) {
             s.tracked.erase(s.tracked.begin() + static_cast<ptrdiff_t>(i));
         } else {
             ++i;

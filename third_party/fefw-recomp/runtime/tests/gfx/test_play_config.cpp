@@ -3,6 +3,7 @@
 #include <SDL3/SDL_keyboard.h>
 #include <SDL3/SDL_scancode.h>
 
+#include <cctype>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -15,6 +16,7 @@
 #include "nxrt/input_source.h"
 #include "nxrt/render_quality.h"
 #include "play/play_types.h"
+#include "play/prompt_resolve.h"
 #include "test_framework.h"
 NXTEST_GROUP(play_config)
 
@@ -1298,6 +1300,41 @@ NXTEST(prompt_style_bad_value_names_the_key) {
     CHECK(!parse_settings("[prompts]\nstyle = banana\n", &s, &err));
     CHECK(err.find("style") != std::string::npos);
     CHECK(err.find("line 2") != std::string::npos);
+}
+
+// The keyboard style's badge text (issue #134): what a game that draws its own glyphs gets to render, so it must be short, upper
+// case and made only of shapes a stroke font can draw.
+NXTEST(keyboard_short_labels_fit_a_badge) {
+    struct Case {
+        InKind kind;
+        int code;
+        const char* want;
+    };
+    const Case cases[] = {
+        {InKind::Key, SDL_SCANCODE_E, "E"},
+        {InKind::Key, SDL_SCANCODE_W, "W"},
+        {InKind::Key, SDL_SCANCODE_4, "4"},
+        {InKind::Key, SDL_SCANCODE_SPACE, "SPC"},
+        {InKind::Key, SDL_SCANCODE_RETURN, "ENT"},
+        {InKind::Key, SDL_SCANCODE_TAB, "TAB"},
+        {InKind::Key, SDL_SCANCODE_ESCAPE, "ESC"},
+        {InKind::Key, SDL_SCANCODE_BACKSPACE, "BSP"},
+        {InKind::Key, SDL_SCANCODE_LCTRL, "CTL"},
+        {InKind::Key, SDL_SCANCODE_LSHIFT, "SHF"},
+        {InKind::Key, SDL_SCANCODE_F1, "F1"},
+        {InKind::Mouse, 1, "LMB"},
+        {InKind::Mouse, 3, "RMB"},
+        {InKind::Wheel, 1, "WUP"},
+        {InKind::Wheel, -1, "WDN"},
+    };
+    for (const Case& c : cases) {
+        const InputId id{c.kind, c.code};
+        CHECK_EQ(kbm_short_label(id), std::string(c.want));
+        const std::string s = kbm_short_label(id);
+        CHECK(!s.empty() && s.size() <= 3);
+        for (char ch : s) CHECK(std::isupper(static_cast<unsigned char>(ch)) || std::isdigit(static_cast<unsigned char>(ch)));
+    }
+    CHECK_EQ(kbm_short_label(InputId{}), std::string());
 }
 
 NXTEST(prompt_style_round_trip_every_style) {

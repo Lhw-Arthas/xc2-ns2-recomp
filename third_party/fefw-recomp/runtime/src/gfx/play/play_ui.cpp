@@ -1457,20 +1457,22 @@ void tab_controls(UiHost& host, const LiveStatus& live, Page& p, float bottom_h)
 
     card_group("手柄参数设置 (实时生效)", "Gamepad Tuning (Live)");
     {
-        static const char* const kPromptZh[] = {"自动识别 (推荐)", "任天堂 Switch", "微软 Xbox", "索尼 PlayStation"};
-        static const char* const kPromptEn[] = {"Auto (recommended)", "Nintendo Switch", "Xbox", "PlayStation"};
+        static const char* const kPromptZh[] = {"自动识别 (推荐)", "任天堂 Switch", "微软 Xbox", "索尼 PlayStation", "键盘鼠标"};
+        static const char* const kPromptEn[] = {"Auto (recommended)", "Nintendo Switch", "Xbox", "PlayStation", "Keyboard & Mouse"};
         int ps_idx = 0;
         switch (p.edit.prompts.style) {
             case PromptStyle::Switch:      ps_idx = 1; break;
             case PromptStyle::Xbox:        ps_idx = 2; break;
             case PromptStyle::PlayStation: ps_idx = 3; break;
+            case PromptStyle::Keyboard:    ps_idx = 4; break;
             default:                       ps_idx = 0; break;
         }
-        if (card_choice("prompt_style", "手柄类型", "Controller",
-                        "只需选择你正在使用的手柄（或保持自动识别）。微软/索尼手柄在菜单与大地图自动采用 A/× 确定、B/○ 取消，进入战斗后自动切换为与手柄位置对齐的菱形战技盘与 QTE 提示，切换立即生效。",
-                        "Pick your controller (or leave on Auto). Xbox/PlayStation use A/Cross to confirm and B/Circle to cancel outside battle, and automatically align battle arts diamond & QTE prompts in combat.",
-                        &ps_idx, kPromptZh, kPromptEn, 4, false, true)) {
-            static const PromptStyle kMap[] = {PromptStyle::Auto, PromptStyle::Switch, PromptStyle::Xbox, PromptStyle::PlayStation};
+        if (card_choice("prompt_style", "手柄类型 / 按键提示", "Controller / Prompts",
+                        "只需选择你正在使用的手柄（或保持自动识别）。微软/索尼手柄在菜单与大地图自动采用 A/× 确定、B/○ 取消，进入战斗后自动切换为与手柄位置对齐的菱形战技盘与 QTE 提示；选「键盘鼠标」则每个按键提示直接显示你在控制设置里绑定的键（如 E、空格、鼠标左键），改键后立即跟随。切换立即生效。",
+                        "Pick your controller (or leave on Auto). Xbox/PlayStation use A/Cross to confirm and B/Circle to cancel outside battle, and automatically align battle arts diamond & QTE prompts in combat. Keyboard & Mouse shows the key you bound for each button instead of a pad glyph, and follows a rebind at once.",
+                        &ps_idx, kPromptZh, kPromptEn, 5, false, true)) {
+            static const PromptStyle kMap[] = {PromptStyle::Auto, PromptStyle::Switch, PromptStyle::Xbox, PromptStyle::PlayStation,
+                                               PromptStyle::Keyboard};
             p.edit.prompts.style = kMap[ps_idx];
             p.edit.pad.label_abxy = false;
             Settings cur = host.settings();
@@ -1480,7 +1482,7 @@ void tab_controls(UiHost& host, const LiveStatus& live, Page& p, float bottom_h)
         }
         // Issue #146: which button confirms on a pad that is not a Switch pad. The pad mapping and the glyphs both follow this, so the
         // icon on screen always names the button that works. Hidden for the Switch style, where the diamond is the console's own.
-        if (p.edit.prompts.style != PromptStyle::Switch) {
+        if (p.edit.prompts.style != PromptStyle::Switch && p.edit.prompts.style != PromptStyle::Keyboard) {
             static const char* const kConfirmZh[] = {"南侧确认 (A / ✕)", "东侧确认 (B / ○)"};
             static const char* const kConfirmEn[] = {"South confirms (A / Cross)", "East confirms (B / Circle)"};
             int cf_idx = (p.edit.prompts.confirm == ConfirmButton::East) ? 1 : 0;

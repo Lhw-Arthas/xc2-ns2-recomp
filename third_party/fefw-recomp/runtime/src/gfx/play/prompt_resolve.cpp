@@ -3,6 +3,8 @@
 #include "nxrt/host_device.h"
 
 #include <cctype>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "nxrt/game.h"
@@ -113,6 +115,33 @@ const char* icon_front_uuid(Icon i) { const PromptIcon* p = icon_of(i); return p
 std::string kbm_pack_name(const InputId& id) {
     const std::string n = lower_ascii(input_name(id));
     return n.empty() ? std::string() : "kbm/" + n;
+}
+
+std::string kbm_short_label(const InputId& id) {
+    const std::string key = lower_ascii(input_name(id));
+    if (key.empty()) return {};
+    // The names SDL and input_name() produce, cut down to what a badge can show. Only capital letters and digits, so a game that
+    // draws these with a stroke font needs no other shapes.
+    static const std::pair<const char*, const char*> kNames[] = {
+        {"return", "ENT"},     {"keypad enter", "ENT"}, {"space", "SPC"},      {"left shift", "SHF"},  {"right shift", "SHF"},
+        {"tab", "TAB"},        {"backspace", "BSP"},    {"escape", "ESC"},     {"left ctrl", "CTL"},   {"right ctrl", "CTL"},
+        {"left alt", "ALT"},   {"right alt", "ALT"},    {"delete", "DEL"},     {"insert", "INS"},      {"home", "HOM"},
+        {"end", "END"},        {"page up", "PGU"},      {"page down", "PGD"},  {"caps lock", "CAP"},   {"print screen", "PRT"},
+        {"mouse1", "LMB"},     {"mouse2", "MMB"},       {"mouse3", "RMB"},     {"mouse4", "M4"},       {"mouse5", "M5"},
+        {"wheelup", "WUP"},    {"wheeldown", "WDN"},
+    };
+    for (const auto& n : kNames)
+        if (key == n.first) return n.second;
+    if (key.size() == 1 && std::isalnum(static_cast<unsigned char>(key[0]))) return std::string(1, static_cast<char>(std::toupper(key[0])));
+    if (key.size() <= 3 && key[0] == 'f' && key.size() > 1) {   // f1 .. f24
+        bool digits = true;
+        for (size_t i = 1; i < key.size(); ++i) digits &= std::isdigit(static_cast<unsigned char>(key[i])) != 0;
+        if (digits) return "F" + key.substr(1);
+    }
+    std::string out;
+    for (char c : key)
+        if (std::isalnum(static_cast<unsigned char>(c)) && out.size() < 3) out += static_cast<char>(std::toupper(c));
+    return out;
 }
 
 std::string pad_button_name(PromptStyle style, const PadSettings& pad, bool label_abxy, Btn b) {

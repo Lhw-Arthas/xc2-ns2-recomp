@@ -262,6 +262,9 @@ struct G {
 
     // button prompts: the device the player used last (Auto style) and a counter that changes with the bindings
     LastDevice last_dev = LastDevice::None;
+    // [prompts] style keyboard: the short label per prompt slot, and the settings epoch it was computed for (guarded by mu).
+    uint64_t key_labels_epoch = ~0ull;
+    char key_labels[12][16] = {};
     int last_pad_kind = 0;
     uint64_t settings_epoch = 1;
 
@@ -1741,12 +1744,35 @@ uint64_t act_activations(int act) {
     return st.engine->activations(static_cast<Act>(act));
 }
 
+PromptKeyLabels live_prompt_key_labels() {
+    G& st = g();
+    PromptKeyLabels out;
+    std::lock_guard<std::mutex> lk(st.mu);
+    out.epoch = st.settings_epoch;
+    if (st.key_labels_epoch != st.settings_epoch) {
+        st.key_labels_epoch = st.settings_epoch;
+        // The order the game's prompt atlases are patched in: A, B, X, Y, Minus, Plus, L, R, ZL, ZR, then the two ZL/ZR copies.
+        static const Btn kOrder[12] = {Btn::A, Btn::B, Btn::X, Btn::Y, Btn::Minus, Btn::Plus,
+                                       Btn::L, Btn::R, Btn::ZL, Btn::ZR, Btn::ZL, Btn::ZR};
+        for (int i = 0; i < 12; ++i) {
+            st.key_labels[i][0] = 0;
+            InputId id;
+            if (!input_for_button(st.settings, Ctx::Menu, kOrder[i], &id)) continue;
+            const std::string s = kbm_short_label(id);
+            std::snprintf(st.key_labels[i], sizeof st.key_labels[i], "%s", s.c_str());
+        }
+    }
+    std::memcpy(out.label, st.key_labels, sizeof out.label);
+    return out;
+}
+
 LivePadConfig live_pad_config() {
     const G& st = g();
     LivePadConfig c;
     c.label_abxy = st.pad_cfg_label_abxy.load(std::memory_order_relaxed);
     c.prompt_style = st.pad_cfg_prompt_style.load(std::memory_order_relaxed);
     c.prompt_confirm = st.pad_cfg_prompt_confirm.load(std::memory_order_relaxed);
+    c.last_device = static_cast<int>(st.last_dev);
     c.stick_deadzone = st.pad_cfg_ls_dz.load(std::memory_order_relaxed);
     c.right_deadzone = st.pad_cfg_rs_dz.load(std::memory_order_relaxed);
     c.stick_max = st.pad_cfg_stick_max.load(std::memory_order_relaxed);

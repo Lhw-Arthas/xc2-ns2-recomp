@@ -75,6 +75,11 @@ bool input_for_button(const Settings& s, Ctx ctx, Btn b, InputId* out);
 // Pack entry name of an input: "kbm/w", "kbm/left ctrl", "kbm/mouse1", "kbm/wheelup".
 std::string kbm_pack_name(const InputId& id);
 
+// A short label for an input, for games that draw their own prompt glyphs instead of the pack (XC2): "E", "SPC", "ENT", "CTL",
+// "LMB", "RMB", "WUP", "WDN", "F1". Uppercase letters and digits only, at most three of them, so it fits a small badge; "" for
+// an input that has no name.
+std::string kbm_short_label(const InputId& id);
+
 // Pad styles (Xbox, PlayStation): the pack entry of the physical button that presses Switch button b ("ps/cross", "xbox/lb"), following the
 // pad remap and the label question, as resolve_icon does for an icon. "" when nothing presses it or the source has no icon (a stick click).
 // For games that draw their own prompt glyphs instead of PromptGame's textures (Fortune's Weave: font glyphs, games/fefw/fefw_prompts.cpp).

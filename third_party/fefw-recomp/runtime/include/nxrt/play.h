@@ -81,6 +81,7 @@ struct LivePadConfig {
     bool label_abxy = false;
     int prompt_style = 4;                   // 0=Switch, 1=Xbox, 2=PlayStation, 3=Keyboard, 4=Auto (matches PromptStyle enum)
     int prompt_confirm = 0;                 // [prompts] confirm: 0=South (Xbox A, PlayStation Cross), 1=East (Xbox B, PlayStation Circle)
+    int last_device = 0;                    // the device used last, for [prompts] style auto: 0 none, 1 keyboard/mouse, 2 pad (LastDevice)
     float stick_deadzone = 0.10f;
     float right_deadzone = 0.10f;
     float stick_max = 1.0f;                 // left stick outer-range scale (0.5..1.0; issue #76)
@@ -96,6 +97,16 @@ struct LivePadConfig {
     float rumble_scale = 1.0f;
 };
 LivePadConfig live_pad_config();
+
+// [prompts] style keyboard, for games that draw their own prompt glyphs (XC2): the short label of the input bound to each prompt
+// slot, in the order the game patches its button cells: A, B, X, Y, Minus, Plus, L, R, ZL, ZR, ZL2, ZR2. "" when nothing is bound.
+// Recomputed when the bindings change; `epoch` is the settings epoch it was computed for, so a caller can skip its own work while it
+// stays the same. Any thread (takes the settings lock briefly).
+struct PromptKeyLabels {
+    uint64_t epoch = 0;
+    char label[12][16] = {};
+};
+PromptKeyLabels live_prompt_key_labels();
 // Publishes the external input source's mapped Switch state (buttons + sticks -32767..32767) so the F1 menu's
 // gamepad navigation (- + + chord, A/B/D-pad) and Live Switch Pad Monitor work live. Returns the Switch button mask
 // currently held back from the game by the overlay (e.g. buttons still held right after closing the menu).
