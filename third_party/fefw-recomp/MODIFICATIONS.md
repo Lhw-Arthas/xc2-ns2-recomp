@@ -412,6 +412,9 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
   - `runtime/src/gfx/play/prompt_resolve.{h,cpp}`: `input_for_act()` answers the input bound to an action (a key first, then the mouse), which is what a prompt for an axis needs - `input_for_button()` only knows buttons, and a stick or a d-pad has none.
   - `runtime/include/nxrt/play.h`, `runtime/src/gfx/play/play.cpp`: `PromptKeyLabels::label` grows to sixteen entries. 12..15 are the axis prompts, written as one character per side ("AD", "JL", "ZC"): the left stick's horizontal pair, the right stick's, the d-pad's horizontal pair and its vertical pair.
 
+- **2026-12-03 (a wheel notch is a tap, not a hold):**
+  - `runtime/src/gfx/play/play_engine.cpp`: a wheel notch held its bound action for the whole `[timing] pulse_ms` (80 by default). Two notches a few tens of milliseconds apart therefore left the button pressed throughout, the game saw one long press and fell back to its own key repeat, and the wheel read as sticky. A notch now pulses for at most 40 ms: long enough to survive a 60 Hz frame, short enough that a release falls between two notches at a normal scroll rate.
+
 - **2026-12-03 (which binding a prompt names, and mouse glyphs):**
   - `runtime/src/gfx/play/prompt_resolve.{h,cpp}`: `input_for_button()` takes a `LabelPrefer` instead of `prefer_key`: file order (the icon pack path, unchanged), key first (a digit key, then any key, then the mouse), or mouse first (a mouse button, then the same). The confirm/cancel pair uses mouse first, because a PC player looks for a left and a right mouse button there rather than a letter.
   - `runtime/src/gfx/play/play.cpp`: slots A and B ask with `kLabelMouseFirst`; the rest keep `kLabelKeyFirst`.

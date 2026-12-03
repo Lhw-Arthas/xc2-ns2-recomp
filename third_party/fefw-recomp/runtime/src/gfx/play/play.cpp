@@ -1778,15 +1778,21 @@ PromptKeyLabels live_prompt_key_labels() {
             // [bindings.menu]): ask where the prompt actually appears.
             const Ctx where = (a < 2) ? Ctx::Play : Ctx::Menu;
             char side[2] = {0, 0};
+            bool wheel = false;
             for (int k = 0; k < 2; ++k) {
                 InputId id;
                 if (!input_for_act(st.settings, where, kAxis[a][k], &id)) continue;
+                if (id.kind == InKind::Wheel) wheel = true;
                 const std::string s = kbm_short_label(id);
                 side[k] = s.empty() ? 0 : s[0];
             }
-            st.key_labels[12 + a][0] = side[0];
-            st.key_labels[12 + a][1] = side[1];
-            st.key_labels[12 + a][2] = 0;
+            // The wheel drives an axis as one control, not as two keys: name it once so the prompt can draw a mouse wheel instead of "WU".
+            std::snprintf(st.key_labels[12 + a], sizeof st.key_labels[12 + a], "%s", wheel ? "WHEEL" : "");
+            if (!wheel) {
+                st.key_labels[12 + a][0] = side[0];
+                st.key_labels[12 + a][1] = side[1];
+                st.key_labels[12 + a][2] = 0;
+            }
         }
     }
     std::memcpy(out.label, st.key_labels, sizeof out.label);

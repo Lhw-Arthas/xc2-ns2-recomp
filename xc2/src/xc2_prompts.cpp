@@ -227,7 +227,7 @@ enum GlyphKind {
     kGlyphText,   // the keyboard/mouse style: a short key label drawn with the stroke font below
     kGlyphMouseLeft,   // a mouse with its left button lit (confirm / attack)
     kGlyphMouseRight,  // ... its right button (cancel)
-    kGlyphMouseMiddle, // ... its wheel (middle click)
+    kGlyphMouseWheel,  // ... its wheel (scrolling, and the d-pad prompts)
 };
 
 // A key label that names a mouse button is drawn as a mouse with that button lit, the way a PC game shows it; everything else uses the
@@ -236,7 +236,7 @@ GlyphKind glyph_for_label(const char* label) {
     if (!label) return kGlyphText;
     if (std::strcmp(label, "LMB") == 0) return kGlyphMouseLeft;
     if (std::strcmp(label, "RMB") == 0) return kGlyphMouseRight;
-    if (std::strcmp(label, "MMB") == 0) return kGlyphMouseMiddle;
+    if (std::strcmp(label, "MMB") == 0 || std::strcmp(label, "WHEEL") == 0) return kGlyphMouseWheel;
     return kGlyphText;
 }
 
@@ -287,17 +287,24 @@ constexpr StrokeGlyph kStroke[] = {
     {'9', 4, "4,3 1,3 0,2 0,1 1,0 3,0 4,1 4,4 2,6 0.5,6"},
 };
 
-// A mouse, seen from above: body outline, the two buttons split at the top, and the one this prompt names lit. which: 0 left, 1 right,
-// 2 the wheel. Normalized to the badge, same space as the stroke font (y down).
+// A mouse, seen from above: one body outline for all three prompts, the two buttons split at the top with the named one lit, or - for the
+// wheel - a small rounded bar standing where the wheel sits. which: 0 left, 1 right, 2 the wheel.
+// Normalized to the badge, same space as the stroke font (y down).
 float sd_mouse(float px, float py, int which) {
     const float body = sd_round_box(px, py, 0.f, 0.02f, 0.155f, 0.215f, 0.135f);
     const float ring = std::fabs(body) - 0.030f;          // the body as an outline
     const float top = -0.195f, split = -0.02f;            // the buttons run from the top edge down to the split
     float d = ring;
+    d = std::min(d, sd_segment(px, py, -0.155f, split, 0.155f, split) - 0.020f);       // the line under the buttons
+    if (which == 2) {
+        // The wheel: a rounded bar centred in the button area, drawn with the same stroke width as the body.
+        const float bar = sd_round_box(px, py, 0.f, (top + split) * 0.5f + 0.015f, 0.038f, 0.062f, 0.034f);
+        d = std::min(d, std::fabs(bar) - 0.020f);
+        return d;
+    }
     d = std::min(d, sd_segment(px, py, 0.f, top + 0.02f, 0.f, split) - 0.020f);        // the split between the buttons
-    d = std::min(d, sd_segment(px, py, -0.155f, split, 0.155f, split) - 0.020f);       // below the buttons
     const bool in_buttons = (py > top + 0.03f) && (py < split - 0.02f) && (body < -0.045f);
-    const bool in_side = (which == 0) ? (px < -0.02f) : (which == 1) ? (px > 0.02f) : (std::fabs(px) < 0.055f);
+    const bool in_side = (which == 0) ? (px < -0.02f) : (px > 0.02f);
     if (in_buttons && in_side) d = std::min(d, -0.04f);   // lit: solid ink
     return d;
 }
@@ -431,7 +438,7 @@ void render_ui_badge(uint32_t size, bool glow, GlyphKind kind, int slot, const c
         if (kind == kGlyphText) return sd_text(strokes, px, gy);
         if (kind == kGlyphMouseLeft)   return sd_mouse(px, gy, 0);
         if (kind == kGlyphMouseRight)  return sd_mouse(px, gy, 1);
-        if (kind == kGlyphMouseMiddle) return sd_mouse(px, gy, 2);
+        if (kind == kGlyphMouseWheel)  return sd_mouse(px, gy, 2);
         switch (kind) {
             case kGlyphPsCross:    return sd_ps_cross(px, gy, 0.175f, 0.044f);
             case kGlyphPsCircle:   return sd_ps_circle(px, gy, 0.205f, 0.042f);
@@ -509,7 +516,7 @@ void render_qte_ps_orb(uint32_t size, GlyphKind kind, const char* text, std::vec
         if (kind == kGlyphText) return sd_text(strokes, px, py);
         if (kind == kGlyphMouseLeft)   return sd_mouse(px, py, 0);
         if (kind == kGlyphMouseRight)  return sd_mouse(px, py, 1);
-        if (kind == kGlyphMouseMiddle) return sd_mouse(px, py, 2);
+        if (kind == kGlyphMouseWheel)  return sd_mouse(px, py, 2);
         switch (kind) {
             case kGlyphPsCross:    return sd_ps_cross(px, py, 0.165f, 0.044f);
             case kGlyphPsCircle:   return sd_ps_circle(px, py, 0.195f, 0.042f);
@@ -605,7 +612,7 @@ void render_qte_push_ps_button(bool pressed, GlyphKind kind, const char* text, s
         if (kind == kGlyphText) return sd_text(strokes, gx, gy);
         if (kind == kGlyphMouseLeft)   return sd_mouse(gx, gy, 0);
         if (kind == kGlyphMouseRight)  return sd_mouse(gx, gy, 1);
-        if (kind == kGlyphMouseMiddle) return sd_mouse(gx, gy, 2);
+        if (kind == kGlyphMouseWheel)  return sd_mouse(gx, gy, 2);
         switch (kind) {
             case kGlyphPsCross:    return sd_ps_cross(gx, gy, 0.205f, 0.052f);
             case kGlyphPsCircle:   return sd_ps_circle(gx, gy, 0.235f, 0.050f);
