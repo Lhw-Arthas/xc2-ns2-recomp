@@ -133,6 +133,15 @@ bool input_for_act(const Settings& s, Ctx ctx, Act act, InputId* out) {
     return false;
 }
 
+bool act_has_wheel_binding(const Settings& s, Ctx ctx, Act act) {
+    if (act == Act::None) return false;
+    const Ctx order[] = {ctx, Ctx::Play, Ctx::Menu, Ctx::Alt, Ctx::Map, Ctx::Inspect, Ctx::All};
+    for (Ctx c : order)
+        for (const Binding& bd : s.bindings)
+            if (bd.act == act && bd.in.kind == InKind::Wheel && binding_applies(s, bd, c)) return true;
+    return false;
+}
+
 std::string kbm_pack_name(const InputId& id) {
     const std::string n = lower_ascii(input_name(id));
     return n.empty() ? std::string() : "kbm/" + n;

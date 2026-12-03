@@ -1778,11 +1778,12 @@ PromptKeyLabels live_prompt_key_labels() {
             // [bindings.menu]): ask where the prompt actually appears.
             const Ctx where = (a < 2) ? Ctx::Play : Ctx::Menu;
             char side[2] = {0, 0};
-            bool wheel = false;
+            // The wheel has to be asked for separately: input_for_act() prefers a key, so it would answer A/D and never the wheel.
+            const bool wheel = act_has_wheel_binding(st.settings, where, kAxis[a][0]) ||
+                               act_has_wheel_binding(st.settings, where, kAxis[a][1]);
             for (int k = 0; k < 2; ++k) {
                 InputId id;
                 if (!input_for_act(st.settings, where, kAxis[a][k], &id)) continue;
-                if (id.kind == InKind::Wheel) wheel = true;
                 const std::string s = kbm_short_label(id);
                 side[k] = s.empty() ? 0 : s[0];
             }

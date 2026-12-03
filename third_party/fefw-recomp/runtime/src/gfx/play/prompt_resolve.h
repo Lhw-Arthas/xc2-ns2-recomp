@@ -84,6 +84,11 @@ bool input_for_button(const Settings& s, Ctx ctx, Btn b, InputId* out, LabelPref
 // axis side of input_for_button: a stick or a d-pad is not a button, so a prompt for one has to name the key that drives it.
 bool input_for_act(const Settings& s, Ctx ctx, Act act, InputId* out);
 
+// True when a wheel notch drives this action in the given context. A wheel moves an axis as one control, so a prompt for that axis should
+// name the wheel rather than the two keys that also happen to be bound to its two sides - and input_for_act() cannot answer this, because
+// it prefers a key and would never reach the wheel.
+bool act_has_wheel_binding(const Settings& s, Ctx ctx, Act act);
+
 // Pack entry name of an input: "kbm/w", "kbm/left ctrl", "kbm/mouse1", "kbm/wheelup".
 std::string kbm_pack_name(const InputId& id);
 
