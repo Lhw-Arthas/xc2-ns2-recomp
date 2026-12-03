@@ -149,7 +149,7 @@ std::string pad_button_name(PromptStyle style, const PadSettings& pad, bool labe
     return pad_name(style, pad, label_abxy, b);
 }
 
-bool input_for_button(const Settings& s, Ctx ctx, Btn b, InputId* out) {
+bool input_for_button(const Settings& s, Ctx ctx, Btn b, InputId* out, bool prefer_key) {
     const uint64_t bit = button_bit(b);
     if (!bit) return false;
     // actions that do exactly this button: the named game actions first, the raw btn_ ones last
@@ -163,14 +163,18 @@ bool input_for_button(const Settings& s, Ctx ctx, Btn b, InputId* out) {
         }
     // the current context first, then the others (a menu button is still worth showing while playing)
     const Ctx order[] = {ctx, Ctx::Menu, Ctx::Play, Ctx::Alt, Ctx::Map, Ctx::Inspect, Ctx::All};
-    for (Ctx c : order)
-        for (Act a : cands)
-            for (const Binding& bd : s.bindings)
-                if (bd.act == a && binding_applies(s, bd, c)) {
-                    *out = bd.in;
-                    return true;
-                }
-    return false;
+    auto find = [&](bool keys_only) {
+        for (Ctx c : order)
+            for (Act a : cands)
+                for (const Binding& bd : s.bindings)
+                    if (bd.act == a && binding_applies(s, bd, c) && (!keys_only || bd.in.kind == InKind::Key)) {
+                        *out = bd.in;
+                        return true;
+                    }
+        return false;
+    };
+    if (prefer_key && find(true)) return true;
+    return find(false);
 }
 
 std::string resolve_icon(const ResolveIn& in, Icon icon) {

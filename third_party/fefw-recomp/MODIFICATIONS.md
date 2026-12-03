@@ -401,3 +401,7 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
   - `runtime/include/nxrt/play.h`, `runtime/src/gfx/play/play.cpp`: `live_prompt_key_labels()` publishes the label of the input bound to each of the twelve prompt slots (A, B, X, Y, Minus, Plus, L, R, ZL, ZR and the two ZL/ZR copies) together with the settings epoch it was computed for, so a game can repaint on a rebind. `LivePadConfig` gains `last_device`, so an `auto` prompt style can follow the device used last.
   - `runtime/src/gfx/play/play_ui.cpp`: the F1 Controls prompt selector gains "Keyboard & Mouse" (five entries) and the confirm-button row is hidden for that style.
   - `runtime/tests/gfx/test_play_config.cpp`: `keyboard_short_labels_fit_a_badge` pins the label vocabulary (one to three capital letters or digits, never empty) for keys, mouse buttons and the wheel.
+
+- **2026-12-03 (prompt label stability and a lock-free label epoch):**
+  - `runtime/src/gfx/play/prompt_resolve.{h,cpp}`: `input_for_button()` gains `prefer_key` (default false, so the icon pack path is unchanged). A prompt that names a key is stable and unambiguous; with a mouse button also bound to the same Switch button, the label used to flip between the two depending on which binding came first in the file.
+  - `runtime/include/nxrt/play.h`, `runtime/src/gfx/play/play.cpp`: `live_prompt_key_epoch()` publishes the label epoch as a lock-free atomic, so a caller that caches the labels does not take the play layer's state lock on every frame.

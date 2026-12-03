@@ -383,8 +383,9 @@ void render_ui_badge(uint32_t size, bool glow, GlyphKind kind, int slot, const c
     const bool tall_trigger = (slot == 10 || slot == 11);
 
     // The label is laid out once per cell, never per pixel (see build_text).
+    // Kept well inside the silhouette: a label that runs to the edge of the disc reads as cramped, and the game's own glyphs never do.
     const TextStrokes strokes =
-        (kind == kGlyphText) ? build_text(text, is_shoulder ? 0.52f : 0.62f, is_shoulder ? 0.26f : 0.34f) : TextStrokes{};
+        (kind == kGlyphText) ? build_text(text, is_shoulder ? 0.46f : 0.54f, is_shoulder ? 0.26f : 0.34f) : TextStrokes{};
 
     auto eval_shape = [&](float px, float py) -> float {
         if (is_shoulder) return sd_shoulder_badge(px, py, is_left, tall_trigger);
@@ -465,7 +466,7 @@ void render_qte_ps_orb(uint32_t size, GlyphKind kind, const char* text, std::vec
     out.assign(static_cast<size_t>(size) * size * 4, 0);
     const float aa = 1.15f / static_cast<float>(size);
 
-    const TextStrokes strokes = (kind == kGlyphText) ? build_text(text, 0.46f, 0.30f) : TextStrokes{};
+    const TextStrokes strokes = (kind == kGlyphText) ? build_text(text, 0.42f, 0.26f) : TextStrokes{};
 
     auto eval_glyph = [&](float px, float py) -> float {
         if (kind == kGlyphText) return sd_text(strokes, px, py);
@@ -558,7 +559,7 @@ void render_qte_push_ps_button(bool pressed, GlyphKind kind, const char* text, s
     const float cy_bot = 76.5f;
     const float aa = 0.025f;
 
-    const TextStrokes strokes = (kind == kGlyphText) ? build_text(text, 0.62f, 0.44f) : TextStrokes{};
+    const TextStrokes strokes = (kind == kGlyphText) ? build_text(text, 0.54f, 0.38f) : TextStrokes{};
 
     auto eval_glyph = [&](float gx, float gy) -> float {
         if (kind == kGlyphText) return sd_text(strokes, gx, gy);
@@ -738,6 +739,10 @@ struct PromptState {
     std::vector<uint8_t> push_orig[kPushSlotCount];    // snapshotted linear 192x160 BC3 blocks for lossless Switch restore & Xbox swap
     std::vector<uint8_t> push_ps_ab[4];                // cached PlayStation 3D mash blocks: 0=Circle_up, 1=Circle_down, 2=Cross_up, 3=Cross_down
     std::vector<TrackedTex> tracked;
+    // The key labels of the bindings, refreshed only when the play layer says they moved (its epoch is a lock-free atomic, so the
+    // common frame costs one load and never takes the play layer's lock).
+    nxrt::play::PromptKeyLabels key_labels;
+    uint64_t key_labels_seen = ~0ull;
     uint32_t scan_countdown = 0;
     int last_style = -1;
     int last_swap_ab = -1;
@@ -1183,9 +1188,14 @@ void tick() {
     const nxrt::play::LivePadConfig pcfg = nxrt::play::live_pad_config();
     const EffectiveStyle style =
         resolve_effective_style(pcfg.prompt_style, g_pad_kind.load(std::memory_order_relaxed), pcfg.label_abxy, pcfg.last_device);
-    // The keyboard labels only change with the bindings; the play layer recomputes them on that epoch, so this is a copy in the
-    // common case. Fetched before the scan so a texture tracked this frame is painted with the current bindings.
-    const nxrt::play::PromptKeyLabels key_labels = nxrt::play::live_prompt_key_labels();
+    // The keyboard labels only change with the bindings: ask the lock-free epoch first, and take the snapshot (which does lock) only
+    // when it moved. Fetched before the scan so a texture tracked this frame is painted with the current bindings.
+    const uint64_t key_epoch = nxrt::play::live_prompt_key_epoch();
+    if (key_epoch != s.key_labels_seen) {
+        s.key_labels = nxrt::play::live_prompt_key_labels();
+        s.key_labels_seen = s.key_labels.epoch;
+    }
+    const nxrt::play::PromptKeyLabels& key_labels = s.key_labels;
     bool raw_is_battle = false;
     int weapon_drawn = -1;
     const bool in_battle_stance = read_in_battle_stance(raw_is_battle, weapon_drawn);

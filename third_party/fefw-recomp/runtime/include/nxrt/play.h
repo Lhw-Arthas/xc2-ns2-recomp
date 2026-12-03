@@ -107,6 +107,9 @@ struct PromptKeyLabels {
     char label[12][16] = {};
 };
 PromptKeyLabels live_prompt_key_labels();
+// The epoch of the bindings the labels above were computed for, as a lock-free atomic: a caller that caches the labels can compare this
+// every frame and only take the (locked) snapshot above when it actually changed.
+uint64_t live_prompt_key_epoch();
 // Publishes the external input source's mapped Switch state (buttons + sticks -32767..32767) so the F1 menu's
 // gamepad navigation (- + + chord, A/B/D-pad) and Live Switch Pad Monitor work live. Returns the Switch button mask
 // currently held back from the game by the overlay (e.g. buttons still held right after closing the menu).

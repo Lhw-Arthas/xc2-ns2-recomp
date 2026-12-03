@@ -263,7 +263,9 @@ struct G {
     // button prompts: the device the player used last (Auto style) and a counter that changes with the bindings
     LastDevice last_dev = LastDevice::None;
     // [prompts] style keyboard: the short label per prompt slot, and the settings epoch it was computed for (guarded by mu).
+    // key_labels_pub lets a per-frame caller skip the lock while the bindings have not changed.
     uint64_t key_labels_epoch = ~0ull;
+    std::atomic<uint64_t> key_labels_pub{0};
     char key_labels[12][16] = {};
     int last_pad_kind = 0;
     uint64_t settings_epoch = 1;
@@ -1757,14 +1759,17 @@ PromptKeyLabels live_prompt_key_labels() {
         for (int i = 0; i < 12; ++i) {
             st.key_labels[i][0] = 0;
             InputId id;
-            if (!input_for_button(st.settings, Ctx::Menu, kOrder[i], &id)) continue;
+            if (!input_for_button(st.settings, Ctx::Menu, kOrder[i], &id, /*prefer_key=*/true)) continue;
             const std::string s = kbm_short_label(id);
             std::snprintf(st.key_labels[i], sizeof st.key_labels[i], "%s", s.c_str());
         }
     }
     std::memcpy(out.label, st.key_labels, sizeof out.label);
+    st.key_labels_pub.store(out.epoch, std::memory_order_release);
     return out;
 }
+
+uint64_t live_prompt_key_epoch() { return g().key_labels_pub.load(std::memory_order_acquire); }
 
 LivePadConfig live_pad_config() {
     const G& st = g();
