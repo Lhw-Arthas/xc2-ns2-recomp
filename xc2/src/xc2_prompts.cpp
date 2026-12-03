@@ -716,10 +716,21 @@ enum AtlasKind : int {
     kAtlasButton = 0,    // /menu/image/button.wilay (512x256 BC7, 64x64 cells)
     kAtlasFontIcon = 1,  // /menu/image/font_icon.wilay (384x192 BC3, 48x48 cells)
     kAtlasQte = 2,       // /menu/image/mnu032_button_icon[_new].wilay (576x144 BC3, 144x144 cells)
-    kAtlasPush = 3,      // /menu/image/mnu032_button_push_main.wilay (8 separate 192x160 BC3 sprites: A/B/X/Y up & down)
+    // The single-atlas loop casts its index k straight to AtlasKind: kAtlasSpecial MUST stay at kSingleAtlasCount-1 (3).
+    kAtlasSpecial = 3,   // /menu/image/mnu314_special_base01.wilay (256x64 BC3: red "Special!" pill + white X badge, Merc Assault HUD)
+    kAtlasPush = 4,      // /menu/image/mnu032_button_push_main.wilay (8 separate 192x160 BC3 sprites: A/B/X/Y up & down)
 };
 
-constexpr int kSingleAtlasCount = 3;
+constexpr int kSingleAtlasCount = 4;
+constexpr uint32_t kSpecialTexW = 184;   // /menu/image/mnu314_special_base01.wilay (Merc Assault "Special!" pill)
+constexpr uint32_t kSpecialTexH = 40;
+// The white badge disc sits at (24,19) r~12.5 in that atlas; the Switch X is baked into it. The glyph is repainted inside
+// this rectangle, which stays strictly inside the disc so the pill's rounded alpha edge and gradient are left alone.
+// The rectangle must be 4-pixel aligned (the block patch path rejects anything else) and still sit strictly inside the disc.
+constexpr uint32_t kSpecialGlyphX = 16;
+constexpr uint32_t kSpecialGlyphY = 12;
+constexpr uint32_t kSpecialGlyphW = 16;
+constexpr uint32_t kSpecialGlyphH = 16;
 constexpr int kPushSlotCount = 8;  // 0=A_up, 1=A_down, 2=B_up, 3=B_down, 4=X_up, 5=X_down, 6=Y_up, 7=Y_down
 
 struct CellRect {
@@ -811,6 +822,7 @@ struct PromptState {
         {"/menu/image/button.wilay",             512, 256, 4096,  false, {}},
         {"/menu/image/font_icon.wilay",          384, 192, 4096,  false, {}},
         {"/menu/image/mnu032_button_icon.wilay", 576, 144, 16384, false, {}},
+        {"/menu/image/mnu314_special_base01.wilay", 184, 40, 4096, false, {}},
     };
     bool push_sigs_loaded = false;
     std::vector<uint8_t> push_prefix[kPushSlotCount];  // 16384-byte unique tiled prefixes from mnu032_button_push_main.wilay [2..9]
@@ -985,6 +997,49 @@ const char* style_name(EffectiveStyle s) {
 // the game's own icon says which cell it comes from - and whether it comes from these atlases at all. Diagnostic only.
 const bool g_probe = std::getenv("XC2_PROMPT_PROBE") != nullptr;
 
+// Issue #132: the Merc Assault "Special!" pill bakes the Switch X into its white badge disc. Repaint only the glyph inside
+// that disc for the other prompt styles: Xbox shows Y, PlayStation the positional triangle, the keyboard layout the key the
+// special button is bound to. The rectangle stays inside the disc, so the pill's rounded edge and gradient are untouched.
+void render_special_glyph(EffectiveStyle style, const char* label, std::vector<uint8_t>& out) {
+    const uint32_t w = kSpecialGlyphW, h = kSpecialGlyphH;
+    out.assign(static_cast<size_t>(w) * h * 4, 0);
+    const RGBA paper{0.98f, 0.98f, 0.98f, 1.0f};
+    const RGBA ink{0.66f, 0.14f, 0.11f, 1.0f};   // the X colour measured in the live texture
+    TextStrokes strokes{};
+    float tri_r = -1.f;
+    if (style == kStylePlayStation) {
+        tri_r = 0.62f;
+    } else if (style == kStyleXbox) {
+        strokes = build_text("Y", 1.50f, 1.70f);
+    } else {
+        const char* t = (label && *label) ? label : "X";
+        strokes = build_text(t, 1.50f, 1.70f);
+    }
+    // Supersample 8x8 per texel. The badge is only ~25 px across in a 184x40 atlas, and a thin one-pixel stroke breaks up in BC3;
+    // an isotropic coordinate system (one unit = half the rect height on BOTH axes) keeps the stroke width honest.
+    constexpr int kSuper = 8;
+    const float half = 0.5f * static_cast<float>(h);
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            float cov = 0.f;
+            for (int sy = 0; sy < kSuper; ++sy) {
+                for (int sx = 0; sx < kSuper; ++sx) {
+                    const float u = (static_cast<float>(x) + (static_cast<float>(sx) + 0.5f) / kSuper - 0.5f * static_cast<float>(w)) / half;
+                    const float v = (static_cast<float>(y) + (static_cast<float>(sy) + 0.5f) / kSuper - 0.5f * static_cast<float>(h)) / half;
+                    const float d = (tri_r > 0.f) ? sd_ps_triangle(u, v, tri_r, 0.10f) : sd_text(strokes, u, v);
+                    cov += std::clamp(0.5f - d * half, 0.f, 1.f);
+                }
+            }
+            cov /= static_cast<float>(kSuper * kSuper);
+            uint8_t* q = &out[(static_cast<size_t>(y) * w + x) * 4];
+            q[0] = static_cast<uint8_t>(std::clamp((paper.r * (1.f - cov) + ink.r * cov) * 255.f + 0.5f, 0.f, 255.f));
+            q[1] = static_cast<uint8_t>(std::clamp((paper.g * (1.f - cov) + ink.g * cov) * 255.f + 0.5f, 0.f, 255.f));
+            q[2] = static_cast<uint8_t>(std::clamp((paper.b * (1.f - cov) + ink.b * cov) * 255.f + 0.5f, 0.f, 255.f));
+            q[3] = 255;
+        }
+    }
+}
+
 bool apply_to_texture(PromptState& s, TrackedTex& tex, EffectiveStyle style, bool swap_ab, const char (*labels)[16], uint64_t epoch) {
     // The keyboard labels follow the bindings, so they are part of what a tracked texture has to be up to date with; a rebind has to
     // repaint every cell even though the style did not change.
@@ -994,6 +1049,34 @@ bool apply_to_texture(PromptState& s, TrackedTex& tex, EffectiveStyle style, boo
     const bool same_swap = keyboard || tex.applied_swap_ab == swap_ab;
     if (tex.applied_style == style && same_swap && same_epoch) return true;
     const bool ab_only = !keyboard && tex.applied_style == style && tex.applied_swap_ab != swap_ab;
+
+    if (tex.kind == kAtlasSpecial) {
+        // The Merc Assault HUD's "Special!" pill (184x40 BC3) has the Switch X baked into its white badge (issue #132).
+        // Switch must show the original art; every other style replaces just the glyph inside the disc.
+        if (tex.orig_blocks.empty()) return false;
+        bool ok = false;
+        if (style == kStyleSwitch) {
+            const auto& b = tex.orig_blocks[0];
+            ok = nxrt::gfx::texture_write_blocks(tex.id, 0, 0, 0, kSpecialTexW, kSpecialTexH, b.data(), b.size());
+            if (!ok) return false;
+            ++g_paints;
+            if (tex.applied_style != style) {
+                NXLOG_I(kTag, "restored /menu/image/mnu314_special_base01.wilay (tex %u) -> Switch", tex.id);
+            }
+        } else {
+            std::vector<uint8_t> rgba;
+            render_special_glyph(style, keyboard && labels ? labels[2] : nullptr, rgba);
+            ok = nxrt::gfx::texture_patch_rgba(tex.id, 0, kSpecialGlyphX, kSpecialGlyphY, kSpecialGlyphW, kSpecialGlyphH,
+                                               rgba.data(), kPromptBc7Quality);
+            if (!ok) return false;
+            ++g_paints;
+            NXLOG_I(kTag, "patched /menu/image/mnu314_special_base01.wilay (tex %u) -> %s", tex.id, style_name(style));
+        }
+        tex.applied_style = style;
+        tex.applied_swap_ab = swap_ab;
+        tex.applied_epoch = epoch;
+        return true;
+    }
 
     if (tex.kind == kAtlasPush) {
         if (tex.push_slot < 0 || tex.push_slot >= kPushSlotCount) return false;
@@ -1231,7 +1314,12 @@ bool apply_to_texture(PromptState& s, TrackedTex& tex, EffectiveStyle style, boo
     return true;
 }
 
+
 bool snapshot_original(PromptState& s, TrackedTex& tex) {
+    if (tex.kind == kAtlasSpecial) {
+        tex.orig_blocks.resize(1);
+        return nxrt::gfx::texture_read_blocks(tex.id, 0, 0, 0, kSpecialTexW, kSpecialTexH, &tex.orig_blocks[0]);
+    }
     if (tex.kind == kAtlasPush) {
         if (tex.push_slot < 0 || tex.push_slot >= kPushSlotCount) return false;
         if (s.push_orig[tex.push_slot].empty()) {
