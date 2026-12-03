@@ -914,22 +914,30 @@ bool apply_to_texture(PromptState& s, TrackedTex& tex, EffectiveStyle style, boo
             ++g_paints;
             return true;
         }
+        // Records the cell as up to date without painting (there is nothing to restore from). Without this a missing snapshot would be
+        // retried on every frame, which is exactly how the keyboard style dropped to 9 fps.
+        auto mark_current = [&]() {
+            tex.applied_style = style;
+            tex.applied_swap_ab = swap_ab;
+            tex.applied_epoch = epoch;
+            return true;
+        };
         bool ok = false;
         if (style == kStyleSwitch) {
             const auto& b = s.push_orig[tex.push_slot];
-            if (b.empty()) return true;
+            if (b.empty()) return mark_current();
             ok = nxrt::gfx::texture_write_blocks(tex.id, 0, 0, 0, 192, 160, b.data(), b.size());
         } else if (style == kStyleXbox) {
             const int src_slot = xbox_src_for_sw(sw, swap_ab) * 2 + (pressed ? 1 : 0);
             const auto& b = s.push_orig[src_slot];
-            if (b.empty()) return true;
+            if (b.empty()) return mark_current();
             ok = nxrt::gfx::texture_write_blocks(tex.id, 0, 0, 0, 192, 160, b.data(), b.size());
         } else if (keyboard) {
             const char* label = labels ? labels[sw] : "";
             if (!label || !*label) {
                 // Nothing is bound to that button: the game's own icon is the honest answer.
                 const auto& b = s.push_orig[tex.push_slot];
-                if (b.empty()) return true;
+                if (b.empty()) return mark_current();
                 ok = nxrt::gfx::texture_write_blocks(tex.id, 0, 0, 0, 192, 160, b.data(), b.size());
             } else {
                 std::vector<uint8_t> rgba;
