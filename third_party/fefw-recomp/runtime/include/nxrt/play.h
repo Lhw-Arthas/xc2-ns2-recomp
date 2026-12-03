@@ -80,6 +80,7 @@ void set_external_mouse_capture(bool on);
 struct LivePadConfig {
     bool label_abxy = false;
     int prompt_style = 4;                   // 0=Switch, 1=Xbox, 2=PlayStation, 3=Keyboard, 4=Auto (matches PromptStyle enum)
+    int prompt_confirm = 0;                 // [prompts] confirm: 0=South (Xbox A, PlayStation Cross), 1=East (Xbox B, PlayStation Circle)
     float stick_deadzone = 0.10f;
     float right_deadzone = 0.10f;
     float stick_max = 1.0f;                 // left stick outer-range scale (0.5..1.0; issue #76)

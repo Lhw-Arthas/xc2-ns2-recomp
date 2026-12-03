@@ -1478,6 +1478,22 @@ void tab_controls(UiHost& host, const LiveStatus& live, Page& p, float bottom_h)
             cur.pad.label_abxy = false;
             host.apply(cur);
         }
+        // Issue #146: which button confirms on a pad that is not a Switch pad. The pad mapping and the glyphs both follow this, so the
+        // icon on screen always names the button that works. Hidden for the Switch style, where the diamond is the console's own.
+        if (p.edit.prompts.style != PromptStyle::Switch) {
+            static const char* const kConfirmZh[] = {"南侧确认 (A / ✕)", "东侧确认 (B / ○)"};
+            static const char* const kConfirmEn[] = {"South confirms (A / Cross)", "East confirms (B / Circle)"};
+            int cf_idx = (p.edit.prompts.confirm == ConfirmButton::East) ? 1 : 0;
+            if (card_choice("prompt_confirm", "确认键", "Confirm button",
+                            "非 Switch 手柄在菜单与野外用哪个键确认：南侧是 Xbox A / PlayStation ✕（默认，与之前所有版本一致），东侧是 Xbox B / PlayStation ○（日式习惯）。手柄映射和屏幕上的按键图标会一起改，选完立即生效；战斗里的战技盘与 QTE 始终按菱形位置排列，不受此项影响。",
+                            "On a pad that is not a Switch pad, which button confirms in menus and the field: South is the Xbox A / PlayStation Cross (the default, as every build before), East is the Xbox B / PlayStation Circle (the Japanese convention). The pad mapping and the on-screen icons change together and take effect at once; the battle arts diamond and QTE stay positional either way.",
+                            &cf_idx, kConfirmZh, kConfirmEn, 2, false, true)) {
+                p.edit.prompts.confirm = (cf_idx == 1) ? ConfirmButton::East : ConfirmButton::South;
+                Settings cur = host.settings();
+                cur.prompts.confirm = p.edit.prompts.confirm;
+                host.apply(cur);
+            }
+        }
     }
     if (card_slider_f("ls_dz", "左摇杆死区", "Left stick dead zone",
                       "过滤左摇杆（移动）中心轻微漂移，数值越大需要推得越远才开始响应。",

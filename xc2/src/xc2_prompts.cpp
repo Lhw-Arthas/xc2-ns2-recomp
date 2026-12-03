@@ -589,8 +589,9 @@ struct PromptState {
 std::atomic<uint64_t> g_main_base{0};
 std::atomic<int> g_pad_kind{-1};            // -1 none, 0 other, 1 Xbox, 2 PlayStation, 3 Switch
 std::atomic<bool> g_ticked{false};          // true once tick() has run at least once
-std::atomic<bool> g_non_switch{false};      // true when effective style is Xbox or PlayStation
-std::atomic<bool> g_in_battle_stance{false};// true only when lead player has weapon drawn (Battle Arts active)
+// The one answer both sides use (pad mapping in xc2_boot.cpp, glyphs here): computed in tick() from the style, the battle stance and
+// [prompts] confirm. Write-only otherwise.
+std::atomic<bool> g_swap_ab{false};
 
 template <typename T>
 bool safe_read(uint64_t addr, T& out) {
@@ -943,7 +944,9 @@ bool is_active() {
 }
 
 bool swap_confirm_active() {
-    return g_non_switch.load(std::memory_order_relaxed) && !g_in_battle_stance.load(std::memory_order_relaxed);
+    // Computed once per frame in tick() from the style, the battle stance and [prompts] confirm, so the pad mapping in xc2_boot.cpp and
+    // the glyphs drawn here can never disagree (issue #146).
+    return g_swap_ab.load(std::memory_order_relaxed);
 }
 
 void tick() {
@@ -957,17 +960,22 @@ void tick() {
     int weapon_drawn = -1;
     const bool in_battle_stance = read_in_battle_stance(raw_is_battle, weapon_drawn);
     const bool non_switch = (style != kStyleSwitch);
-    g_non_switch.store(non_switch, std::memory_order_relaxed);
-    g_in_battle_stance.store(in_battle_stance, std::memory_order_relaxed);
-    const bool swap_ab = non_switch && !in_battle_stance;
+    // [prompts] confirm = east keeps the PlayStation (and Xbox) diamond positional outside battle too: East confirms, South cancels, and
+    // the glyphs are left unswapped so Circle sits on A and Cross on B (issue #146). Battle is positional either way.
+    const bool confirm_east = (pcfg.prompt_confirm == 1);
+    const bool swap_ab = non_switch && !in_battle_stance && !confirm_east;
+    g_swap_ab.store(swap_ab, std::memory_order_relaxed);
 
     const bool style_changed = (static_cast<int>(style) != s.last_style);
     const bool swap_changed = (static_cast<int>(swap_ab) != s.last_swap_ab);
     if (style_changed || swap_changed) {
         s.last_style = static_cast<int>(style);
         s.last_swap_ab = static_cast<int>(swap_ab);
-        NXLOG_I(kTag, "active controller prompts: %s (mode=%s, battle=%d, weapon=%d, req=%d, pad_kind=%d)",
-                style_name(style), swap_ab ? "menu/field(A=confirm)" : "battle/positional",
+        const char* mode = swap_ab ? "menu/field(A=confirm)"
+                                   : (non_switch && !in_battle_stance ? "menu/field(East=confirm)" : "battle/positional");
+        NXLOG_I(kTag, "active controller prompts: %s (mode=%s, confirm=%s, battle=%d, weapon=%d, req=%d, pad_kind=%d)",
+                style_name(style), mode,
+                confirm_east ? "east" : "south",
                 raw_is_battle ? 1 : 0, weapon_drawn,
                 pcfg.prompt_style, g_pad_kind.load(std::memory_order_relaxed));
     }
@@ -1047,8 +1055,7 @@ void shutdown() {
     s.last_swap_ab = -1;
     s.scan_countdown = 0;
     g_ticked.store(false, std::memory_order_relaxed);
-    g_non_switch.store(false, std::memory_order_relaxed);
-    g_in_battle_stance.store(false, std::memory_order_relaxed);
+    g_swap_ab.store(false, std::memory_order_relaxed);
 }
 
 }  // namespace xc2::prompts

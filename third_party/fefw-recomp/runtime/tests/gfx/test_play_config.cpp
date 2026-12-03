@@ -122,7 +122,7 @@ bool same_settings(const Settings& a, const Settings& b) {
           ea.upscale.frame_generation == eb.upscale.frame_generation))
         return false;
     if (!(ea.latency.mode == eb.latency.mode && ea.latency.log_timings == eb.latency.log_timings && ea.latency.frames_ahead == eb.latency.frames_ahead)) return false;
-    if (a.prompts.style != b.prompts.style) return false;
+    if (a.prompts.style != b.prompts.style || a.prompts.confirm != b.prompts.confirm) return false;
     const FpsSettings &fa = a.fps, &fb = b.fps;
     if (!(fa.show == fb.show && fa.key == fb.key && fa.corner == fb.corner && fa.detail == fb.detail && fa.in_screenshots == fb.in_screenshots))
         return false;
@@ -1309,6 +1309,71 @@ NXTEST(prompt_style_round_trip_every_style) {
         std::string err;
         REQUIRE_MSG(parse_settings(text, &r, &err), err);
         CHECK(r.prompts.style == s.prompts.style);
+        CHECK(same_settings(s, r));
+        CHECK_EQ(format_settings(r), text);
+    }
+}
+
+NXTEST(confirm_button_default_is_south) {
+    Settings s;
+    CHECK(s.prompts.confirm == ConfirmButton::South);
+    CHECK(default_settings().prompts.confirm == ConfirmButton::South);
+}
+
+NXTEST(confirm_button_names_and_aliases) {
+    const char* names[] = {"south", "east"};
+    for (int i = 0; i < kConfirmButtonCount; ++i) {
+        const ConfirmButton c = static_cast<ConfirmButton>(i);
+        CHECK(std::string(confirm_button_name(c)) == names[i]);
+        ConfirmButton back = ConfirmButton::South;
+        REQUIRE_MSG(parse_confirm_button(names[i], &back), names[i]);
+        CHECK(back == c);
+    }
+    ConfirmButton c = ConfirmButton::South;
+    REQUIRE(parse_confirm_button("EAST", &c));
+    CHECK(c == ConfirmButton::East);
+    REQUIRE(parse_confirm_button("circle", &c));
+    CHECK(c == ConfirmButton::East);
+    REQUIRE(parse_confirm_button("o", &c));
+    CHECK(c == ConfirmButton::East);
+    REQUIRE(parse_confirm_button("cross", &c));
+    CHECK(c == ConfirmButton::South);
+    REQUIRE(parse_confirm_button("bottom", &c));
+    CHECK(c == ConfirmButton::South);
+    CHECK(!parse_confirm_button("north", &c));
+    CHECK(!parse_confirm_button("", &c));
+}
+
+NXTEST(confirm_button_parses_and_round_trips) {
+    Settings s;
+    std::string err;
+    REQUIRE_MSG(parse_settings("[prompts]\nconfirm = east\n", &s, &err), err);
+    CHECK(s.prompts.confirm == ConfirmButton::East);
+    const std::string text = format_settings(s);
+    CHECK(text.find("confirm = east") != std::string::npos);
+    Settings r;
+    REQUIRE_MSG(parse_settings(text, &r, &err), err);
+    CHECK(r.prompts.confirm == ConfirmButton::East);
+    CHECK(same_settings(s, r));
+    CHECK_EQ(format_settings(r), text);
+}
+
+NXTEST(confirm_button_rejects_unknown_value) {
+    Settings s;
+    std::string err;
+    CHECK(!parse_settings("[prompts]\nconfirm = north\n", &s, &err));
+    CHECK(err.find("confirm") != std::string::npos);
+}
+
+NXTEST(confirm_button_round_trip_every_value) {
+    for (int i = 0; i < kConfirmButtonCount; ++i) {
+        Settings s = default_settings();
+        s.prompts.confirm = static_cast<ConfirmButton>(i);
+        const std::string text = format_settings(s);
+        Settings r;
+        std::string err;
+        REQUIRE_MSG(parse_settings(text, &r, &err), err);
+        CHECK(r.prompts.confirm == s.prompts.confirm);
         CHECK(same_settings(s, r));
         CHECK_EQ(format_settings(r), text);
     }
