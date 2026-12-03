@@ -117,14 +117,19 @@ const char* icon_front_uuid(Icon i) { const PromptIcon* p = icon_of(i); return p
 bool input_for_act(const Settings& s, Ctx ctx, Act act, InputId* out) {
     if (act == Act::None) return false;
     const Ctx order[] = {ctx, Ctx::Play, Ctx::Menu, Ctx::Alt, Ctx::Map, Ctx::Inspect, Ctx::All};
+    // Within one context a binding written for that context beats an `all` one that also applies. File order must not decide: a
+    // [bindings.menu] entry would otherwise only win when it happens to be written before the [bindings.all] one, which is exactly
+    // how A/D lost to Z/C.
     for (int pass = 0; pass < 2; ++pass)
         for (Ctx c : order)
-            for (const Binding& bd : s.bindings) {
-                if (bd.act != act || !binding_applies(s, bd, c)) continue;
-                if (pass == 0 && bd.in.kind != InKind::Key) continue;
-                *out = bd.in;
-                return true;
-            }
+            for (int layer = 0; layer < 2; ++layer)
+                for (const Binding& bd : s.bindings) {
+                    if (bd.act != act || !binding_applies(s, bd, c)) continue;
+                    if (layer == 0 ? bd.ctx != c : bd.ctx == c) continue;
+                    if (pass == 0 && bd.in.kind != InKind::Key) continue;
+                    *out = bd.in;
+                    return true;
+                }
     return false;
 }
 
@@ -184,15 +189,17 @@ bool input_for_button(const Settings& s, Ctx ctx, Btn b, InputId* out, bool pref
     auto find = [&](int pass) {
         for (Ctx c : order)
             for (Act a : cands)
-                for (const Binding& bd : s.bindings) {
-                    if (bd.act != a || !binding_applies(s, bd, c)) continue;
-                    const bool key = bd.in.kind == InKind::Key;
-                    const bool digit = key && bd.in.code >= SDL_SCANCODE_1 && bd.in.code <= SDL_SCANCODE_9;
-                    if (pass == 0 && !digit) continue;
-                    if (pass == 1 && !key) continue;
-                    *out = bd.in;
-                    return true;
-                }
+                for (int layer = 0; layer < 2; ++layer)   // a binding of this context beats an all one (see input_for_act)
+                    for (const Binding& bd : s.bindings) {
+                        if (bd.act != a || !binding_applies(s, bd, c)) continue;
+                        if (layer == 0 ? bd.ctx != c : bd.ctx == c) continue;
+                        const bool key = bd.in.kind == InKind::Key;
+                        const bool digit = key && bd.in.code >= SDL_SCANCODE_1 && bd.in.code <= SDL_SCANCODE_9;
+                        if (pass == 0 && !digit) continue;
+                        if (pass == 1 && !key) continue;
+                        *out = bd.in;
+                        return true;
+                    }
         return false;
     };
     if (prefer_key && (find(0) || find(1))) return true;
