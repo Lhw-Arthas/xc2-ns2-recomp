@@ -537,10 +537,51 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
             acc_x += d.dx;
             acc_y += d.dy;
             const double full = (std::max)(1.0, static_cast<double>(nxrt::play::live_pad_config().mouse_stick_scale));
-            if (acc_x != 0.0 || acc_y != 0.0) {
-                const double dy = mouse_invert_y ? -acc_y : acc_y;
-                klx += static_cast<int>(std::lround(std::clamp(acc_x / full, -1.0, 1.0) * 32767.0));
-                kly += static_cast<int>(std::lround(std::clamp(-dy / full, -1.0, 1.0) * 32767.0));
+
+            // The game adds "stick * speed" to the camera every frame without a delta time, so a stick fed from a time-based
+            // accumulator turns the view faster the higher the frame rate (issue #69: "above 30 fps the view turns faster").
+            // Normalise the stick to a 60 Hz frame, the rate the default sensitivity was tuned at, so 30, 60 and 120 fps all turn
+            // the same amount for the same mouse movement. The period comes from the play layer's frame counter, smoothed, and
+            // falls back to 1.0 (today's behaviour) while it is unknown.
+            static uint64_t last_frame = ~0ull;
+            static uint64_t last_frame_ns = 0;
+            static double frame_s = 1.0 / 60.0;
+            const uint64_t frame = nxrt::play::stats().frames;
+            const uint64_t now = nxrt::FrameLimiter::now_ns();
+            if (frame != last_frame) {
+                if (last_frame != ~0ull && last_frame_ns != 0 && now > last_frame_ns) {
+                    const double measured = static_cast<double>(now - last_frame_ns) * 1e-9;
+                    // Ignore stalls (loading, a shader compile) and impossible values: they are not the frame rate.
+                    if (measured > 0.002 && measured < 0.2) frame_s = frame_s * 0.8 + measured * 0.2;
+                }
+                last_frame = frame;
+                last_frame_ns = now;
+            }
+            const double frame_scale = std::clamp(frame_s * 60.0, 0.25, 2.0);
+
+            // Counts past full deflection used to be clamped away, which is what "a fast flick stops early" is: keep the excess and
+            // hand it out over the next few frames instead (at most two, so a flick never feels like it keeps sliding).
+            static double carry_x = 0.0, carry_y = 0.0;
+            const double dy = mouse_invert_y ? -acc_y : acc_y;
+            const double want_x = acc_x * frame_scale / full + carry_x;
+            const double want_y = -dy * frame_scale / full + carry_y;
+            const double out_x = std::clamp(want_x, -1.0, 1.0);
+            const double out_y = std::clamp(want_y, -1.0, 1.0);
+            carry_x = std::clamp(want_x - out_x, -2.0, 2.0);
+            carry_y = std::clamp(want_y - out_y, -2.0, 2.0);
+            if (out_x != 0.0 || out_y != 0.0) {
+                klx += static_cast<int>(std::lround(out_x * 32767.0));
+                kly += static_cast<int>(std::lround(out_y * 32767.0));
+            }
+            // XC2_MOUSE_DEBUG=1: twice a second, what the camera actually got. The instrument for the 30/60/120 fps A/B.
+            static const bool mouse_dbg = std::getenv("XC2_MOUSE_DEBUG") != nullptr;
+            if (mouse_dbg) {
+                static uint64_t said_ns = 0;
+                if (now - said_ns > 500000000ull) {
+                    said_ns = now;
+                    NXLOG_I("input", "mouse: frame %.2f ms scale %.2f counts %.1f,%.1f stick %.2f,%.2f carry %.2f,%.2f",
+                            frame_s * 1000.0, frame_scale, acc_x, acc_y, out_x, out_y, carry_x, carry_y);
+                }
             }
             acc_x *= 0.55;      // ~10 ms of memory: a frame's worth at 60 fps, and no leftover after a stop
             acc_y *= 0.55;
