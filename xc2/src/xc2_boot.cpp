@@ -502,6 +502,36 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
     const HWND fg = ::GetForegroundWindow();
     const bool focused = own && fg == own;
     const bool menu_blocked = nxrt::play::overlay_blocks_game();
+    // [xc2] frame_boundary = 1 gives play mode a frame clock (frame_boundary_tick), which is the only one XC2 has: the game
+    // names no frame_update site, so play's own Update hook never runs and stats().frames stays 0. One line two seconds in,
+    // so a scripted run shows the period the mouse camera normalises with - the camera itself needs the focus and does not
+    // run in one (issue #69).
+    {
+        // Two lines: 2 s in (still the boot's shader compiles, so it is the pessimistic number) and 8 s later (steady state,
+        // the one the normalisation converges on). Then silent.
+        static int stage = 0;
+        static uint64_t clock0_ns = 0, clock0_frames = 0;
+        if (stage < 2) {
+            const nxrt::play::FrameClock c = nxrt::play::frame_clock();
+            if (c.ns != 0) {
+                if (clock0_ns == 0) {
+                    clock0_ns = c.ns;
+                    clock0_frames = c.frames;
+                } else {
+                    const uint64_t want = stage == 0 ? 2000000000ull : 8000000000ull;
+                    if (c.ns - clock0_ns > want && c.frames > clock0_frames) {
+                        const double s = static_cast<double>(c.ns - clock0_ns) * 1e-9;
+                        const double ms = s * 1000.0 / static_cast<double>(c.frames - clock0_frames);
+                        NXLOG_I("input", "frame clock: %llu frames in %.2f s = %.2f ms per frame (%.1f fps)",
+                                static_cast<unsigned long long>(c.frames - clock0_frames), s, ms, 1000.0 / ms);
+                        ++stage;
+                        clock0_ns = c.ns;
+                        clock0_frames = c.frames;
+                    }
+                }
+            }
+        }
+    }
     // Mouse camera: capture the pointer (relative mode, raw and unaccelerated counts) while the game has the focus and no
     // page is open, and turn the counts into right-stick deflection for this frame. The game's own camera curve runs on top,
     // which is why this drives the stick instead of a yaw angle. [xc2] mouse_capture = 0 leaves the pointer to the game.
@@ -556,13 +586,15 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
             // The game adds "stick * speed" to the camera every frame without a delta time, so a stick fed from a time-based
             // accumulator turns the view faster the higher the frame rate (issue #69: "above 30 fps the view turns faster").
             // Normalise the stick to a 60 Hz frame, the rate the default sensitivity was tuned at, so 30, 60 and 120 fps all turn
-            // the same amount for the same mouse movement. The period comes from the play layer's frame counter, smoothed, and
-            // falls back to 1.0 (today's behaviour) while it is unknown.
+            // the same amount for the same mouse movement. The period comes from play mode's frame clock - frame_boundary_tick,
+            // one tick per presented frame, the only frame counter XC2 has (stats().frames counts Update hook calls and never
+            // moves here) - smoothed, and falls back to 1.0 while it is unknown.
             static uint64_t last_frame = ~0ull;
             static uint64_t last_frame_ns = 0;
             static double frame_s = 1.0 / 60.0;
-            const uint64_t frame = nxrt::play::stats().frames;
-            const uint64_t now = nxrt::FrameLimiter::now_ns();
+            const nxrt::play::FrameClock clock = nxrt::play::frame_clock();
+            const uint64_t frame = clock.frames;
+            const uint64_t now = clock.ns != 0 ? clock.ns : nxrt::FrameLimiter::now_ns();
             if (frame != last_frame) {
                 if (last_frame != ~0ull && last_frame_ns != 0 && now > last_frame_ns) {
                     const double measured = static_cast<double>(now - last_frame_ns) * 1e-9;

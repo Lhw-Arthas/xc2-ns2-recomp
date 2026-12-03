@@ -8,7 +8,7 @@ This directory is a **modified fork** of `Goldoire/fefw-recomp` (the original Gi
 | licence | GPL-3.0-or-later (see [LICENSE](LICENSE) and [LEGAL.md](LEGAL.md)) |
 | fork base commit in this repository | `6f1d964` (2026-11-12, baseline: 26 rounds of XC2 NS2 recomp) |
 | unused upstream directory | `third_party/fefw-recomp/launcher/` is kept strictly as an upstream reference snapshot and is **deprecated/unused** — the active XC2 launcher lives in the repository root `launcher/` |
-| files changed since the base | 208 |
+| files changed since the base | 228 |
 | generated from | `git diff --name-only 6f1d964..HEAD -- third_party/fefw-recomp` |
 
 > **Why this file and not per-file headers.** GPL-3.0 section 5(a) requires the work to carry prominent notices
@@ -424,3 +424,7 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
 
 - **2026-12-03 (BC7 preset per patch call; prompt atlases stop using the photographic one):**
   - `runtime/include/nxrt/tex_patch.h`, `runtime/src/gfx/nvn/nvn_tex_patch.cpp`: `texture_patch_rgba()` takes an optional `bc7_quality` (bc7e preset, -1 = the library default 5 "veryslow"). Procedurally drawn art does not need the preset meant for photographs: measured on a 64x64 badge, one cell encodes in 6.86 ms at preset 5 and 1.61 ms at preset 2, and a full twelve-cell 512x256 atlas was the 160 ms hitch when a game switched its prompt style. Existing callers keep the default.
+
+- **2026-12-03 (a frame clock for a game that drives its own frame boundary; issue #69):**
+  - `runtime/include/nxrt/play.h`, `runtime/src/gfx/play/play.cpp`: new `frame_clock()` returns `{frames, ns}`, counted inside `frame_boundary_tick()`. `Stats::frames` counts Update hook calls, and a game that names no `GamePlay::frame_update` - the case `StartOptions::external_frame_boundary` exists for - makes none, so the only frame counter play mode published never moved for exactly the games that drive the boundary themselves. A caller that needed a frame period therefore measured nothing and fell back to a fixed 60 Hz (XC2's mouse camera did). The tick is counted after `pace_boundary_due()`, which is true only once per present: that is what makes the pair a frame count rather than a count of calls into the function. Measured on a 25 s scripted XC2 run: 53 frames in 2.02 s (38.10 ms, the boot's shader compiles) and 449 frames in 8.01 s (17.84 ms, 56.0 fps) once they finish.
+

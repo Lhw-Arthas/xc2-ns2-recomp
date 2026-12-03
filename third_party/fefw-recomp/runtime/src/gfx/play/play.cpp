@@ -318,6 +318,9 @@ struct G {
     // counters
     std::atomic<uint64_t> frames{0}, pi_calls{0}, aim_frames{0}, events{0}, counts{0};
     std::atomic<bool> thread_mismatch{false};
+    // the external frame boundary (frame_boundary_tick), which is the only frame clock a game without a frame_update
+    // site has: one tick per presented frame, and the time it ran
+    std::atomic<uint64_t> boundary_frames{0}, boundary_ns{0};
 };
 
 SelfTestHost* selftest_host();      // defined after the settings page host
@@ -1857,6 +1860,10 @@ void frame_boundary_tick() {
     G& st = g();
     if (!st.started) return;
     if (!extras::pace_boundary_due()) return;
+    // One tick per presented frame: pace_boundary_due is true only after a present the last boundary has not seen, which is
+    // what makes the count below a frame count and not a count of calls into this function.
+    st.boundary_frames.fetch_add(1, std::memory_order_relaxed);
+    st.boundary_ns.store(now_ns(), std::memory_order_relaxed);
     extras::LowLatency* ll = extras::lowlat();
     if (extras::pace_in_main()) {
         if (ll) ll->wait_in_flight();
@@ -1867,6 +1874,14 @@ void frame_boundary_tick() {
         ll->sim_begin();
         ll->input_sample();
     }
+}
+
+FrameClock frame_clock() {
+    G& st = g();
+    FrameClock c;
+    c.frames = st.boundary_frames.load(std::memory_order_relaxed);
+    c.ns = st.boundary_ns.load(std::memory_order_relaxed);
+    return c;
 }
 
 Stats stats() {

@@ -141,4 +141,13 @@ struct Stats {
 };
 Stats stats();
 
+// The frame clock of a game that drives the frame boundary itself (StartOptions::external_frame_boundary, one
+// frame_boundary_tick per presented frame). Stats::frames counts Update hook calls and such a game makes none, so this is
+// the pair a caller measures a frame period with. Both stay 0 until the first boundary.
+struct FrameClock {
+    uint64_t frames = 0;                    // boundary ticks, one per presented frame
+    uint64_t ns = 0;                        // when the last of them ran
+};
+FrameClock frame_clock();
+
 }  // namespace nxrt::play
