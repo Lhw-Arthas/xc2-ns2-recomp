@@ -2,6 +2,8 @@
 #include "prompt_resolve.h"
 #include "nxrt/host_device.h"
 
+#include <SDL3/SDL_scancode.h>
+
 #include <cctype>
 #include <string>
 #include <utility>
@@ -163,18 +165,24 @@ bool input_for_button(const Settings& s, Ctx ctx, Btn b, InputId* out, bool pref
         }
     // the current context first, then the others (a menu button is still worth showing while playing)
     const Ctx order[] = {ctx, Ctx::Menu, Ctx::Play, Ctx::Alt, Ctx::Map, Ctx::Inspect, Ctx::All};
-    auto find = [&](bool keys_only) {
+    // pass 0: a digit key (the number row, where a four-button diamond lands on a keyboard); 1: any other key; 2: anything, mouse
+    // buttons and the wheel included.
+    auto find = [&](int pass) {
         for (Ctx c : order)
             for (Act a : cands)
-                for (const Binding& bd : s.bindings)
-                    if (bd.act == a && binding_applies(s, bd, c) && (!keys_only || bd.in.kind == InKind::Key)) {
-                        *out = bd.in;
-                        return true;
-                    }
+                for (const Binding& bd : s.bindings) {
+                    if (bd.act != a || !binding_applies(s, bd, c)) continue;
+                    const bool key = bd.in.kind == InKind::Key;
+                    const bool digit = key && bd.in.code >= SDL_SCANCODE_1 && bd.in.code <= SDL_SCANCODE_9;
+                    if (pass == 0 && !digit) continue;
+                    if (pass == 1 && !key) continue;
+                    *out = bd.in;
+                    return true;
+                }
         return false;
     };
-    if (prefer_key && find(true)) return true;
-    return find(false);
+    if (prefer_key && (find(0) || find(1))) return true;
+    return find(2);
 }
 
 std::string resolve_icon(const ResolveIn& in, Icon icon) {

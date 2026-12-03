@@ -70,9 +70,10 @@ std::string resolve_icon(const ResolveIn& in, Icon icon);
 // Keyboard and mouse: the input that presses this Switch button in the given context, following the bindings of the settings.
 // Looks at actions whose [switch] output is exactly that button (confirm and back before the raw btn_ actions), in the bindings that
 // apply in ctx (a binding of the context beats the `all` layer for the same input), then in the other contexts. False: nothing is bound.
-// prefer_key: when a button has both a key and a mouse button bound, answer with the key. A prompt that names a key is stable and
-// unambiguous ("E"), while a mouse button reads as a different control than the one the player thinks of; a button bound only to the
-// mouse still answers with it. Default false: the icon pack path keeps its existing order.
+// prefer_key: answer with the most readable binding rather than the first one in the file. In order: a digit key ("1".."9"), then any
+// other key, then a mouse button or the wheel. A game that draws its own labels wants a short, learnable glyph - and the number row is
+// where a four-button diamond naturally lands on a keyboard - while the file order is whatever the player happened to bind first (the
+// settings page appends). A button bound only to the mouse still answers with it. Default false: the icon pack path is unchanged.
 bool input_for_button(const Settings& s, Ctx ctx, Btn b, InputId* out, bool prefer_key = false);
 
 // Pack entry name of an input: "kbm/w", "kbm/left ctrl", "kbm/mouse1", "kbm/wheelup".
