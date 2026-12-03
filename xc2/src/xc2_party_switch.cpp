@@ -8,6 +8,7 @@
 #include "xc2_party_switch.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstring>
 
 #include "nxrt/config.h"
@@ -1058,8 +1059,31 @@ void wrap_game_applet_update(::Ctx* c) {
     g_was_enabled = feature_on;
     // The keyboard/mouse prompt style also needs the menu state: it is what decides whether the binding context is Menu or Play, and that
     // is what lets one physical key mean "select" in a menu and "move" in the field. Gamepad styles do not ask, so they pay nothing.
-    if (c && (feature_on || g_restore_pending.load(std::memory_order_relaxed) || xc2::prompts::keyboard_style_active()))
+    if (c && (feature_on || g_restore_pending.load(std::memory_order_relaxed) || xc2::prompts::keyboard_style_active())) {
+        // What this costs, measured: two guest calls per frame. Logged every 300 frames (~5 s at 60 fps) so the number is not a guess.
+        const auto t0 = std::chrono::steady_clock::now();
         update_game_menu_state(c);
+        const auto t1 = std::chrono::steady_clock::now();
+        static uint64_t calls = 0, total_ns = 0, max_ns = 0;
+        const uint64_t ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+        ++calls;
+        total_ns += ns;
+        if (ns > max_ns) max_ns = ns;
+        if (calls >= 300) {
+            // Three windows (~15 s) is enough to know the cost; after that the line would only be noise in every log.
+            static int windows = 0;
+            if (windows < 3) {
+                const double mean_us = static_cast<double>(total_ns) / static_cast<double>(calls) / 1000.0;
+                NXLOG_I("party", "menu state check: %llu frames, mean %.1f us, max %.1f us (%.2f%% of a 16.7 ms frame)",
+                        static_cast<unsigned long long>(calls), mean_us, static_cast<double>(max_ns) / 1000.0,
+                        mean_us / 16700.0 * 100.0);
+                ++windows;
+            }
+            calls = 0;
+            total_ns = 0;
+            max_ns = 0;
+        }
+    }
     const bool ready = feature_on && is_cycle_state_ready(false);
     g_chord_ready.store(ready, std::memory_order_relaxed);
     if (!feature_on) {
