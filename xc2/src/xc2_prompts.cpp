@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -273,22 +274,32 @@ const StrokeGlyph* stroke_glyph(char c) {
     return nullptr;
 }
 
-// Distance from (px, py) to the strokes of `text`, centred on the origin and scaled to fit maxw x maxh (normalized units, y down).
-// 1e9 when nothing in the text can be drawn, which reads as "no ink".
-float sd_text(const char* text, float px, float py, float maxw, float maxh) {
-    if (!text || !*text) return 1e9f;
+// One label, laid out once per badge: the pixel loop below only measures distances. Parsing the path strings per pixel made a
+// repaint of the QTE atlases cost ~100 ms a frame (issue: 9 fps after switching to the keyboard style).
+struct TextStrokes {
+    static constexpr int kMaxSegments = 96;
+    float seg[kMaxSegments][4] = {};   // x0, y0, x1, y1
+    int count = 0;
+    float weight = 0.f;                // stroke half-width, in the same normalized units
+    // Bounds of the ink plus a margin, so a sample outside them can answer "no ink" without measuring every segment.
+    float minx = 0.f, miny = 0.f, maxx = 0.f, maxy = 0.f;
+};
+
+TextStrokes build_text(const char* text, float maxw, float maxh) {
+    TextStrokes out;
+    if (!text || !*text) return out;
     constexpr float kGap = 1.5f, kH = 6.f, kWeight = 0.72f;   // stroke half-width in grid units (1.4 px at a 48 px cell)
     constexpr float kThick = 2.f * kWeight;
     float units = 0.f;
     int n = 0;
     for (const char* p = text; *p; ++p)
         if (const StrokeGlyph* g = stroke_glyph(*p)) { units += g->w; ++n; }
-    if (!n) return 1e9f;
+    if (!n) return out;
     units += kGap * static_cast<float>(n - 1);
     const float s = std::min(maxw / (units + kThick), maxh / (kH + kThick));
+    out.weight = kWeight * s;
     float x = -0.5f * units * s;
     const float y0 = -0.5f * kH * s;
-    float d = 1e9f;
     for (const char* p = text; *p; ++p) {
         const StrokeGlyph* g = stroke_glyph(*p);
         if (!g) continue;
@@ -304,13 +315,46 @@ float sd_text(const char* text, float px, float py, float maxw, float maxh) {
             const float gy = std::strtof(q, &e);
             q = e;
             const float qx = x + gx * s, qy = y0 + gy * s;
-            if (have) d = std::min(d, sd_segment(px, py, ax, ay, qx, qy) - kWeight * s);
+            if (have && out.count < TextStrokes::kMaxSegments) {
+                out.seg[out.count][0] = ax;
+                out.seg[out.count][1] = ay;
+                out.seg[out.count][2] = qx;
+                out.seg[out.count][3] = qy;
+                ++out.count;
+            }
             ax = qx;
             ay = qy;
             have = true;
         }
         x += (g->w + kGap) * s;
     }
+    if (out.count > 0) {
+        // Margin covers the stroke half-width plus the widest ink threshold the callers use (0.024 on the 3D key face).
+        const float m = out.weight + 0.06f;
+        out.minx = out.seg[0][0];
+        out.maxx = out.seg[0][0];
+        out.miny = out.seg[0][1];
+        out.maxy = out.seg[0][1];
+        for (int i = 0; i < out.count; ++i) {
+            out.minx = std::min({out.minx, out.seg[i][0], out.seg[i][2]});
+            out.maxx = std::max({out.maxx, out.seg[i][0], out.seg[i][2]});
+            out.miny = std::min({out.miny, out.seg[i][1], out.seg[i][3]});
+            out.maxy = std::max({out.maxy, out.seg[i][1], out.seg[i][3]});
+        }
+        out.minx -= m;
+        out.miny -= m;
+        out.maxx += m;
+        out.maxy += m;
+    }
+    return out;
+}
+
+// Distance from (px, py) to the laid-out strokes; 1e9 (no ink) when there is nothing to draw or the sample is outside the ink's bounds.
+float sd_text(const TextStrokes& t, float px, float py) {
+    if (t.count == 0 || px < t.minx || px > t.maxx || py < t.miny || py > t.maxy) return 1e9f;
+    float d = 1e9f;
+    for (int i = 0; i < t.count; ++i)
+        d = std::min(d, sd_segment(px, py, t.seg[i][0], t.seg[i][1], t.seg[i][2], t.seg[i][3]) - t.weight);
     return d;
 }
 
@@ -338,6 +382,10 @@ void render_ui_badge(uint32_t size, bool glow, GlyphKind kind, int slot, const c
     const bool is_left = (slot == 6 || slot == 8 || slot == 10);
     const bool tall_trigger = (slot == 10 || slot == 11);
 
+    // The label is laid out once per cell, never per pixel (see build_text).
+    const TextStrokes strokes =
+        (kind == kGlyphText) ? build_text(text, is_shoulder ? 0.52f : 0.62f, is_shoulder ? 0.26f : 0.34f) : TextStrokes{};
+
     auto eval_shape = [&](float px, float py) -> float {
         if (is_shoulder) return sd_shoulder_badge(px, py, is_left, tall_trigger);
         return sd_circle(px, py, 0.f, 0.f, glow ? 0.395f : 0.435f);
@@ -345,7 +393,7 @@ void render_ui_badge(uint32_t size, bool glow, GlyphKind kind, int slot, const c
 
     auto eval_glyph = [&](float px, float py) -> float {
         const float gy = is_shoulder ? (py - 0.02f) : py;
-        if (kind == kGlyphText) return sd_text(text, px, gy, is_shoulder ? 0.52f : 0.62f, is_shoulder ? 0.26f : 0.34f);
+        if (kind == kGlyphText) return sd_text(strokes, px, gy);
         switch (kind) {
             case kGlyphPsCross:    return sd_ps_cross(px, gy, 0.175f, 0.044f);
             case kGlyphPsCircle:   return sd_ps_circle(px, gy, 0.205f, 0.042f);
@@ -417,8 +465,10 @@ void render_qte_ps_orb(uint32_t size, GlyphKind kind, const char* text, std::vec
     out.assign(static_cast<size_t>(size) * size * 4, 0);
     const float aa = 1.15f / static_cast<float>(size);
 
+    const TextStrokes strokes = (kind == kGlyphText) ? build_text(text, 0.46f, 0.30f) : TextStrokes{};
+
     auto eval_glyph = [&](float px, float py) -> float {
-        if (kind == kGlyphText) return sd_text(text, px, py, 0.46f, 0.30f);
+        if (kind == kGlyphText) return sd_text(strokes, px, py);
         switch (kind) {
             case kGlyphPsCross:    return sd_ps_cross(px, py, 0.165f, 0.044f);
             case kGlyphPsCircle:   return sd_ps_circle(px, py, 0.195f, 0.042f);
@@ -508,8 +558,10 @@ void render_qte_push_ps_button(bool pressed, GlyphKind kind, const char* text, s
     const float cy_bot = 76.5f;
     const float aa = 0.025f;
 
+    const TextStrokes strokes = (kind == kGlyphText) ? build_text(text, 0.62f, 0.44f) : TextStrokes{};
+
     auto eval_glyph = [&](float gx, float gy) -> float {
-        if (kind == kGlyphText) return sd_text(text, gx, gy, 0.62f, 0.44f);
+        if (kind == kGlyphText) return sd_text(strokes, gx, gy);
         switch (kind) {
             case kGlyphPsCross:    return sd_ps_cross(gx, gy, 0.205f, 0.052f);
             case kGlyphPsCircle:   return sd_ps_circle(gx, gy, 0.235f, 0.050f);
@@ -697,6 +749,9 @@ std::atomic<bool> g_ticked{false};          // true once tick() has run at least
 // The one answer both sides use (pad mapping in xc2_boot.cpp, glyphs here): computed in tick() from the style, the battle stance and
 // [prompts] confirm. Write-only otherwise.
 std::atomic<bool> g_swap_ab{false};
+// How many cells the last tick actually painted. A repaint is a one-off after a style or binding change; if this ever stays non-zero
+// the cache is not holding, and that is what a 9 fps keyboard style looked like (issue: the QTE branch forgot to record its epoch).
+uint64_t g_paints = 0;
 
 template <typename T>
 bool safe_read(uint64_t addr, T& out) {
@@ -856,6 +911,7 @@ bool apply_to_texture(PromptState& s, TrackedTex& tex, EffectiveStyle style, boo
         const bool pressed = (tex.push_slot & 1) != 0;
         if (ab_only && sw >= 2) {
             tex.applied_swap_ab = swap_ab;
+            ++g_paints;
             return true;
         }
         bool ok = false;
@@ -903,6 +959,7 @@ bool apply_to_texture(PromptState& s, TrackedTex& tex, EffectiveStyle style, boo
         tex.applied_style = style;
         tex.applied_swap_ab = swap_ab;
         tex.applied_epoch = epoch;
+        ++g_paints;
         if (!ab_only) {
             NXLOG_I(kTag, "patched /menu/image/mnu032_button_push_main.wilay[%d] (tex %u) -> %s",
                     tex.push_slot + 2, tex.id, style_name(style));
@@ -950,6 +1007,8 @@ bool apply_to_texture(PromptState& s, TrackedTex& tex, EffectiveStyle style, boo
         }
         tex.applied_style = style;
         tex.applied_swap_ab = swap_ab;
+        tex.applied_epoch = epoch;
+        ++g_paints;
         if (!ab_only) NXLOG_I(kTag, "patched %s (tex %u) -> %s", path, tex.id, style_name(style));
         return true;
     }
@@ -1037,6 +1096,7 @@ bool apply_to_texture(PromptState& s, TrackedTex& tex, EffectiveStyle style, boo
     tex.applied_style = style;
     tex.applied_swap_ab = swap_ab;
     tex.applied_epoch = epoch;
+    ++g_paints;
     if (!ab_only) NXLOG_I(kTag, "patched %s (tex %u) -> %s", path, tex.id, style_name(style));
     return true;
 }
@@ -1210,11 +1270,23 @@ void tick() {
     }
 
     // Apply current style & battle-aware A/B mode to every tracked texture (drop any texture destroyed by the game).
+    const uint64_t paints_before = g_paints;
+    const auto repaint_start = std::chrono::steady_clock::now();
     for (size_t i = 0; i < s.tracked.size();) {
         if (!apply_to_texture(s, s.tracked[i], style, swap_ab, key_labels.label, key_labels.epoch)) {
             s.tracked.erase(s.tracked.begin() + static_cast<ptrdiff_t>(i));
         } else {
             ++i;
+        }
+    }
+    // A style or binding change repaints every cell once. Say what that cost when it is not free: the keyboard style used to repaint the
+    // QTE atlases on every single frame, which read as "9 fps after switching to keyboard" and left no trace in the log.
+    const uint64_t painted = g_paints - paints_before;
+    if (painted != 0) {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - repaint_start).count();
+        if (ms >= 2.0 || painted > static_cast<uint64_t>(s.tracked.size())) {
+            NXLOG_I(kTag, "repainted %llu cell(s) in %.1f ms (style %s, %zu tracked)",
+                    static_cast<unsigned long long>(painted), ms, style_name(style), s.tracked.size());
         }
     }
 }
