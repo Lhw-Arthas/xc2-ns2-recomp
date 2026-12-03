@@ -21,6 +21,7 @@ This directory is a **modified fork** of `Goldoire/fefw-recomp` (the original Gi
 
 | `file` | date | change |
 |---|---|---|
+| `runtime/docs/CONFIG.md` | 2026-12-03 | regenerated from `config/keys.tsv`: new `[xc2] voice_max_lines` row (word-wrap budget for subtitle cards and the bottom dialogue bar). |
 | `runtime/src/gfx/nvn/nvn_replay.cpp` | 2026-12-03 | in `set_viewports_and_scissors()`, translate already-16:9-space UI sub-viewports and matching sub-scissors by `uw_pad_x` / `uw_pad_y` without multiplying by `uw_sx` / `uw_sy` (fixes #169 minimap terrain/icon displacement and horizontal squashing in 21:9), while keeping fullscreen UI viewports/scissors centered and scaled to the 16:9 box. |
 | `runtime/include/nxrt/platform.h` + `runtime/src/gfx/platform.cpp` | 2026-12-03 | add `window_title()`: the last title set on the window is remembered (`create_window` records `WindowDesc::title`, `set_window_title` records every later one) so the overlay can put a temporary progress note in the title bar and restore the game's name afterwards. |
 | `runtime/src/gfx/overlay.cpp` + `runtime/docs/CONFIG.md` | 2026-12-03 | the shader-preparation progress moves to the window title bar by default (issue #161): new `[nvn] compile_note_title` (default on) sets `<game title> - Preparing Shaders (N left)` while the background shader queue is non-empty and restores the name when it empties; the bottom-of-screen note (`[nvn] compile_note`) now defaults off. |
