@@ -604,7 +604,10 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
                 last_frame = frame;
                 last_frame_ns = now;
             }
-            const double frame_scale = std::clamp(frame_s * 60.0, 0.25, 2.0);
+            // The bounds are a guard against a nonsense measurement, not a design choice, so they sit at the edges of what a
+            // playable frame rate is: 0.25..3.0 covers 20..240 fps, and 20 is where a scene that slow has other problems. The
+            // ceiling was 2.0 (= exactly 30 fps) until an in-game 30 fps run settled at 35.5 ms and saturated it.
+            const double frame_scale = std::clamp(frame_s * 60.0, 0.25, 3.0);
 
             // Counts past full deflection used to be clamped away, which is what "a fast flick stops early" is: keep the excess and
             // hand it out over the next few frames instead (at most two, so a flick never feels like it keeps sliding).
