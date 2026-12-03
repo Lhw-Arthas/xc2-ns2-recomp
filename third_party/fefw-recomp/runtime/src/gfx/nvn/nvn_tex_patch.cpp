@@ -363,7 +363,7 @@ bool encode_bc3_rgba(uint32_t w, uint32_t h, const uint8_t* rgba, std::vector<ui
     return true;
 }
 
-bool texture_patch_rgba(uint32_t id, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t* rgba) {
+bool texture_patch_rgba(uint32_t id, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t* rgba, int bc7_quality) {
     if (!rgba || ((x | y | w | h) & 3u) || w == 0 || h == 0) return false;
     Ref<Texture> r = texture_by_id(id);
     if (!r) return false;
@@ -372,7 +372,7 @@ bool texture_patch_rgba(uint32_t id, uint32_t layer, uint32_t x, uint32_t y, uin
     if (fmt == NVN_FORMAT_BPTC_UNORM || fmt == NVN_FORMAT_BPTC_UNORM_SRGB) {
         enc.resize(static_cast<size_t>(w / 4) * (h / 4) * 16);
         a2b_options opt{};
-        opt.quality = A2B_DEFAULT_QUALITY;
+        opt.quality = bc7_quality >= 0 ? bc7_quality : A2B_DEFAULT_QUALITY;
         opt.threads = 1;
         opt.allow_opaque_mode6 = 0;
         if (a2b_encode_bc7(w, h, rgba, &opt, enc.data(), enc.size(), nullptr) != A2B_OK) return false;

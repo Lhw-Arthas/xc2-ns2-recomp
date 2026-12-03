@@ -45,6 +45,11 @@ enum EffectiveStyle : int {
 // On Xbox: East='B'(1), South='A'(0), North='Y'(3), West='X'(2).
 constexpr int kXboxFaceSwap[4] = {1, 0, 3, 2};
 
+// The badge art comes from analytic shapes, not a photograph, so the BC7 preset meant for photographic content buys nothing visible
+// and costs an order of magnitude: one 512x256 atlas of twelve 64x64 cells took ~160 ms at the library default (bc7e 5 "veryslow") and
+// a few milliseconds at "fast". Only button.wilay is BC7; the other three atlases are BC3 and ignore this.
+constexpr int kPromptBc7Quality = 2;
+
 // ---- 2D SDF procedural glyph renderer (4x supersampled, zero external assets) --------------------------------------------------
 
 struct RGBA {
@@ -947,7 +952,7 @@ bool apply_to_texture(PromptState& s, TrackedTex& tex, EffectiveStyle style, boo
             } else {
                 std::vector<uint8_t> rgba;
                 render_qte_push_ps_button(pressed, kGlyphText, label, rgba);
-                ok = nxrt::gfx::texture_patch_rgba(tex.id, 0, 0, 0, 192, 160, rgba.data());
+                ok = nxrt::gfx::texture_patch_rgba(tex.id, 0, 0, 0, 192, 160, rgba.data(), kPromptBc7Quality);
             }
         } else {
             const int eff_sw = (swap_ab && sw < 2) ? (1 - sw) : sw;
@@ -959,13 +964,13 @@ bool apply_to_texture(PromptState& s, TrackedTex& tex, EffectiveStyle style, boo
                 } else {
                     std::vector<uint8_t> rgba;
                     render_qte_push_ps_button(pressed, ps_glyph_for_sw(eff_sw), nullptr, rgba);
-                    ok = nxrt::gfx::texture_patch_rgba(tex.id, 0, 0, 0, 192, 160, rgba.data());
+                    ok = nxrt::gfx::texture_patch_rgba(tex.id, 0, 0, 0, 192, 160, rgba.data(), kPromptBc7Quality);
                     if (ok) nxrt::gfx::texture_read_blocks(tex.id, 0, 0, 0, 192, 160, &s.push_ps_ab[cache_idx]);
                 }
             } else {
                 std::vector<uint8_t> rgba;
                 render_qte_push_ps_button(pressed, ps_glyph_for_sw(eff_sw), nullptr, rgba);
-                ok = nxrt::gfx::texture_patch_rgba(tex.id, 0, 0, 0, 192, 160, rgba.data());
+                ok = nxrt::gfx::texture_patch_rgba(tex.id, 0, 0, 0, 192, 160, rgba.data(), kPromptBc7Quality);
             }
         }
         if (!ok) return false;
@@ -1003,7 +1008,7 @@ bool apply_to_texture(PromptState& s, TrackedTex& tex, EffectiveStyle style, boo
                     ok = nxrt::gfx::texture_write_blocks(tex.id, 0, r.x, r.y, r.w, r.h, b.data(), b.size());
                 } else {
                     render_qte_ps_orb(144, kGlyphText, label, rgba);
-                    ok = nxrt::gfx::texture_patch_rgba(tex.id, 0, r.x, r.y, r.w, r.h, rgba.data());
+                    ok = nxrt::gfx::texture_patch_rgba(tex.id, 0, r.x, r.y, r.w, r.h, rgba.data(), kPromptBc7Quality);
                 }
             } else {
                 const int eff_sw = (swap_ab && sw < 2) ? (1 - sw) : sw;
@@ -1012,7 +1017,7 @@ bool apply_to_texture(PromptState& s, TrackedTex& tex, EffectiveStyle style, boo
                     ok = nxrt::gfx::texture_write_blocks(tex.id, 0, r.x, r.y, r.w, r.h, b.data(), b.size());
                 } else {
                     render_qte_ps_orb(144, ps_glyph_for_sw(eff_sw), nullptr, rgba);
-                    ok = nxrt::gfx::texture_patch_rgba(tex.id, 0, r.x, r.y, r.w, r.h, rgba.data());
+                    ok = nxrt::gfx::texture_patch_rgba(tex.id, 0, r.x, r.y, r.w, r.h, rgba.data(), kPromptBc7Quality);
                     if (ok && eff_sw < 2) nxrt::gfx::texture_read_blocks(tex.id, 0, r.x, r.y, r.w, r.h, &tex.ps_ab_blocks[eff_sw]);
                 }
             }
@@ -1051,7 +1056,7 @@ bool apply_to_texture(PromptState& s, TrackedTex& tex, EffectiveStyle style, boo
                 ok = nxrt::gfx::texture_write_blocks(tex.id, 0, r.x, r.y, r.w, r.h, b.data(), b.size());
             } else {
                 render_ui_badge(cell, glow, kGlyphText, sw, label, rgba);
-                ok = nxrt::gfx::texture_patch_rgba(tex.id, 0, r.x, r.y, r.w, r.h, rgba.data());
+                ok = nxrt::gfx::texture_patch_rgba(tex.id, 0, r.x, r.y, r.w, r.h, rgba.data(), kPromptBc7Quality);
             }
         } else {
             const int eff_sw = (swap_ab && sw < 2) ? (1 - sw) : sw;
@@ -1060,7 +1065,7 @@ bool apply_to_texture(PromptState& s, TrackedTex& tex, EffectiveStyle style, boo
                 ok = nxrt::gfx::texture_write_blocks(tex.id, 0, r.x, r.y, r.w, r.h, b.data(), b.size());
             } else {
                 render_ui_badge(cell, glow, ps_glyph_for_sw(eff_sw), sw, nullptr, rgba);
-                ok = nxrt::gfx::texture_patch_rgba(tex.id, 0, r.x, r.y, r.w, r.h, rgba.data());
+                ok = nxrt::gfx::texture_patch_rgba(tex.id, 0, r.x, r.y, r.w, r.h, rgba.data(), kPromptBc7Quality);
                 if (ok && eff_sw < 2) nxrt::gfx::texture_read_blocks(tex.id, 0, r.x, r.y, r.w, r.h, &tex.ps_ab_blocks[eff_sw]);
             }
         }
@@ -1083,7 +1088,7 @@ bool apply_to_texture(PromptState& s, TrackedTex& tex, EffectiveStyle style, boo
                 } else {
                     const bool tall = (slot == 10 || slot == 11);
                     render_ui_badge(cell, glow, kGlyphText, slot, label, rgba);
-                    ok = nxrt::gfx::texture_patch_rgba(tex.id, 0, r.x, r.y, r.w, r.h, rgba.data());
+                    ok = nxrt::gfx::texture_patch_rgba(tex.id, 0, r.x, r.y, r.w, r.h, rgba.data(), kPromptBc7Quality);
                 }
             } else {
                 const bool xbox = (style == kStyleXbox);
@@ -1100,7 +1105,7 @@ bool apply_to_texture(PromptState& s, TrackedTex& tex, EffectiveStyle style, boo
                     case 11: gk = xbox ? kGlyphRT : kGlyphR2; break;
                 }
                 render_ui_badge(cell, glow, gk, slot, nullptr, rgba);
-                ok = nxrt::gfx::texture_patch_rgba(tex.id, 0, r.x, r.y, r.w, r.h, rgba.data());
+                ok = nxrt::gfx::texture_patch_rgba(tex.id, 0, r.x, r.y, r.w, r.h, rgba.data(), kPromptBc7Quality);
             }
             if (!ok) return false;
         }
