@@ -291,21 +291,22 @@ constexpr StrokeGlyph kStroke[] = {
 // wheel - a small rounded bar standing where the wheel sits. which: 0 left, 1 right, 2 the wheel.
 // Normalized to the badge, same space as the stroke font (y down).
 float sd_mouse(float px, float py, int which) {
-    const float body = sd_round_box(px, py, 0.f, 0.02f, 0.155f, 0.215f, 0.135f);
-    const float ring = std::fabs(body) - 0.030f;          // the body as an outline
-    const float top = -0.195f, split = -0.02f;            // the buttons run from the top edge down to the split
+    // As large as the disc allows without touching it: the body reaches about two thirds of the disc's diameter.
+    const float hx = 0.200f, hy = 0.280f, corner = 0.170f, cy = 0.020f, stroke = 0.034f;
+    const float body = sd_round_box(px, py, 0.f, cy, hx, hy, corner);
+    const float ring = std::fabs(body) - stroke;          // the body as an outline
+    const float top = cy - hy, split = cy - 0.030f;       // the buttons run from the top edge down to the split
     float d = ring;
-    d = std::min(d, sd_segment(px, py, -0.155f, split, 0.155f, split) - 0.020f);       // the line under the buttons
+    d = std::min(d, sd_segment(px, py, -hx + 0.02f, split, hx - 0.02f, split) - 0.022f);   // the line under the buttons
     if (which == 2) {
-        // The wheel: a rounded bar centred in the button area, drawn with the same stroke width as the body.
-        const float bar = sd_round_box(px, py, 0.f, (top + split) * 0.5f + 0.015f, 0.038f, 0.062f, 0.034f);
-        d = std::min(d, std::fabs(bar) - 0.020f);
-        return d;
+        // The wheel: a filled rounded bar standing in the button area, filled the same way the two buttons are.
+        const float bar = sd_round_box(px, py, 0.f, (top + split) * 0.5f + 0.010f, 0.052f, 0.082f, 0.046f);
+        return std::min(d, bar);
     }
-    d = std::min(d, sd_segment(px, py, 0.f, top + 0.02f, 0.f, split) - 0.020f);        // the split between the buttons
-    const bool in_buttons = (py > top + 0.03f) && (py < split - 0.02f) && (body < -0.045f);
-    const bool in_side = (which == 0) ? (px < -0.02f) : (px > 0.02f);
-    if (in_buttons && in_side) d = std::min(d, -0.04f);   // lit: solid ink
+    d = std::min(d, sd_segment(px, py, 0.f, top + 0.025f, 0.f, split) - 0.022f);           // the split between the buttons
+    const bool in_buttons = (py > top + 0.035f) && (py < split - 0.022f) && (body < -0.050f);
+    const bool in_side = (which == 0) ? (px < -0.024f) : (px > 0.024f);
+    if (in_buttons && in_side) d = std::min(d, -0.045f);  // lit: solid ink
     return d;
 }
 
