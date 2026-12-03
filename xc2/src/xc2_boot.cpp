@@ -127,6 +127,19 @@ Left Ctrl = btn_rstick
 ; = set_a_3
 ' = set_a_4
 
+[bindings.menu]
+# Keyboard/mouse only: play mode picks this context from the game's own menu state, and a pad never sees it. One physical key then
+# means two things - A/D select in a menu and move in the field, the right button cancels in a menu and does nothing in the field
+# (lock-on is F) - and the wheel sends both axes, because a vertical list ignores left/right and a horizontal row ignores up/down.
+# Both wheel directions are listed here: a binding of this section replaces the [bindings.all] one for the same input.
+WheelUp = dpad_up
+WheelUp = dpad_left
+WheelDown = dpad_down
+WheelDown = dpad_right
+A = dpad_left
+D = dpad_right
+Mouse3 = btn_b
+
 [mouse]
 # The mouse drives the camera and its buttons are bound above, so it must not also act as a menu pointer: with
 # menu_cursor on, the game's touch path takes the left click before the binding sees it, and Mouse1 = btn_a does
