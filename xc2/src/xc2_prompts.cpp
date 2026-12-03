@@ -691,11 +691,17 @@ struct ExtraSlot {
     uint32_t x, y;   // cell in the 8x4 grid
     int label;       // index into PromptKeyLabels::label
 };
-constexpr int kExtraSlotCount = 3;
+// The bottom bar draws "free cursor" with the plain stick glyph and "select" with one of the d-pad dot clusters; the "press" twins
+// and the generic diamond are used elsewhere, so both sets are patched. Cell index = y * 8 + x.
+constexpr int kExtraSlotCount = 7;
 constexpr ExtraSlot kExtraSlots[kExtraSlotCount] = {
-    {0, 0, 14},   // the d-pad diamond ("select" in the bottom bar) -> the d-pad's horizontal pair
-    {1, 1, 12},   // L stick press ("free cursor")                    -> the left stick's horizontal pair
-    {2, 1, 13},   // R stick press                                    -> the right stick's horizontal pair
+    {3, 1, 12},   // 11 L stick ("free cursor" on some screens)      -> the left stick's horizontal pair
+    {4, 1, 13},   // 12 R stick ("free cursor")                       -> the right stick's horizontal pair
+    {1, 1, 12},   // 9  L stick press                                 -> the left stick's horizontal pair
+    {2, 1, 13},   // 10 R stick press                                 -> the right stick's horizontal pair
+    {0, 0, 14},   // 0  d-pad diamond (generic)                       -> the d-pad's horizontal pair
+    {4, 3, 14},   // 28 d-pad dot cluster                             -> the d-pad's horizontal pair
+    {5, 3, 14},   // 29 d-pad dot cluster, one dot filled             -> the d-pad's horizontal pair
 };
 constexpr int kUiTotalSlots = kUiSlotCount + kExtraSlotCount;
 
@@ -713,9 +719,13 @@ std::array<CellRect, kUiTotalSlots> ui_rects(uint32_t c) {
         {0 * c, 2 * c, c, c},  // ZR
         {3 * c, 2 * c, c, c},  // ZL2
         {4 * c, 2 * c, c, c},  // ZR2
-        {kExtraSlots[0].x * c, kExtraSlots[0].y * c, c, c},  // d-pad diamond
-        {kExtraSlots[1].x * c, kExtraSlots[1].y * c, c, c},  // L stick press
-        {kExtraSlots[2].x * c, kExtraSlots[2].y * c, c, c},  // R stick press
+        {kExtraSlots[0].x * c, kExtraSlots[0].y * c, c, c},  // L stick
+        {kExtraSlots[1].x * c, kExtraSlots[1].y * c, c, c},  // R stick
+        {kExtraSlots[2].x * c, kExtraSlots[2].y * c, c, c},  // L stick press
+        {kExtraSlots[3].x * c, kExtraSlots[3].y * c, c, c},  // R stick press
+        {kExtraSlots[4].x * c, kExtraSlots[4].y * c, c, c},  // d-pad diamond
+        {kExtraSlots[5].x * c, kExtraSlots[5].y * c, c, c},  // d-pad cluster
+        {kExtraSlots[6].x * c, kExtraSlots[6].y * c, c, c},  // d-pad cluster, one dot filled
     }};
 }
 
