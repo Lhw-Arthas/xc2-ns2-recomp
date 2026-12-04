@@ -702,6 +702,45 @@ std::map<uint64_t, uint16_t> g_phys;   // granule base -> mask of the physical p
 // (a ~70 ms frame mid-game, 2026-11-20).
 uint64_t g_phys_pages = 0;
 
+constexpr uint64_t kGranule = mem::kAllocGranularity;
+constexpr uint64_t kGranulePages = kGranule / mem::kPage;
+static_assert(kGranulePages == 16, "the page mask of a granule is 16 bits");
+
+// 记录哪些 64 KiB Granule 已经完成了物理提交（true = 已提交，false = 仅 Reserve）
+std::map<uint64_t, bool> g_phys_committed;
+
+LONG CALLBACK phys_demand_commit_veh(PEXCEPTION_POINTERS ep) {
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    const uint64_t fault_addr = static_cast<uint64_t>(ep->ExceptionRecord->ExceptionInformation[1]);
+    const uint64_t g = fault_addr & ~(kGranule - 1);
+
+    std::lock_guard lk(g_mu);
+    auto it = g_phys.find(g);
+    if (it == g_phys.end() || it->second == 0) {
+        return EXCEPTION_CONTINUE_SEARCH; // 不是已映射的物理内存区域，交给其他处理器
+    }
+    if (g_phys_committed[g]) {
+        return EXCEPTION_CONTINUE_SEARCH; // 已经提交过了（可能是其他权限错误）
+    }
+    // Windows 规定：带 MEM_WRITE_WATCH 保留的块，首次提交时必须一次性提交整个保留区 (kGranule = 64 KiB)
+    if (!VirtualAlloc(reinterpret_cast<void*>(g), static_cast<SIZE_T>(kGranule), MEM_COMMIT, PAGE_READWRITE)) {
+        NXLOG_E(kTag, "VEH demand commit failed at %llx, err %lu", U(g), static_cast<unsigned long>(GetLastError()));
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    g_phys_committed[g] = true;
+    return EXCEPTION_CONTINUE_EXECUTION; // 提交完成，恢复游戏指令继续执行
+}
+
+void ensure_phys_veh() {
+    static std::once_flag flag;
+    std::call_once(flag, [] {
+        // 注册为最高优先级 VEH，拦截缺页异常
+        AddVectoredExceptionHandler(1, phys_demand_commit_veh);
+    });
+}
+
 // The physical pages this process may map: the system resource size (GetInfo 16, [process] system_resource_size). VAMM maps its
 // address region granule by granule and keeps asking until MapPhysicalMemory refuses, which is what a console does once the pool
 // is used up; without this bound the retail 3.0.1 build mapped ~49 GB of "physical" pages for the 0xF00000000 address region it
@@ -713,9 +752,6 @@ uint64_t physical_limit() {
     // 1.6 GB mapping fail and the game abort in ThreadManagerImplByHorizon::GetThreadAvailableCoreMask (HANDOVER 90).
     return svc_total_memory();
 }
-constexpr uint64_t kGranule = mem::kAllocGranularity;
-constexpr uint64_t kGranulePages = kGranule / mem::kPage;
-static_assert(kGranulePages == 16, "the page mask of a granule is 16 bits");
 
 uint16_t page_bits(uint64_t g, uint64_t lo, uint64_t hi) {   // the pages of granule g inside [lo, hi)
     const uint64_t a = lo > g ? lo : g, e = hi < g + kGranule ? hi : g + kGranule;
@@ -803,37 +839,37 @@ void map_physical_memory(::Ctx* c) {
             return;
         }
     }
+
+    ensure_phys_veh(); // 确保缺页处理器已注册
+
     for (uint64_t g = addr & ~(kGranule - 1); g < end; g += kGranule) {
         const uint16_t want = page_bits(g, addr, end);
         auto it = g_phys.find(g);
         if (it == g_phys.end()) {
-            // MEM_WRITE_WATCH: the write tracker reads which pages the CPU wrote (GetWriteWatch) instead of making them read-only; a
-            // protection change under a live GPU import of these pages hung the NVIDIA GPU once the CPU and GPU overlapped (write_watch.cpp)
+            // 仅执行 MEM_RESERVE | MEM_WRITE_WATCH，此时 Windows 提交大小为 0！
             if (VirtualAlloc(reinterpret_cast<void*>(g), static_cast<SIZE_T>(kGranule), MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) != reinterpret_cast<void*>(g)) {
                 NXLOG_E(kTag, "MapPhysicalMemory: reserving %llx failed, error %lu", U(g), static_cast<unsigned long>(GetLastError()));
                 svc_ret(c, kernel::kOutOfMemory);
                 return;
             }
             it = g_phys.emplace(g, uint16_t{0}).first;
+            g_phys_committed[g] = false;
         }
         const uint16_t add = static_cast<uint16_t>(want & ~it->second);
-        if (add) mem::ww::forget(g, kGranule, false);   // tracked copies of these pages (nvn pool mirrors) are stale from here
+        if (add) mem::ww::forget(g, kGranule, false);
         for (uint64_t i = 0; i < kGranulePages; ++i) {
             if (!(add & (1u << i))) continue;
-            uint64_t n = 1;   // a run of pages committed at once
+            uint64_t n = 1;
             while (i + n < kGranulePages && (add & (1u << (i + n)))) ++n;
             const uint64_t a = g + i * mem::kPage;
-            if (!VirtualAlloc(reinterpret_cast<void*>(a), static_cast<SIZE_T>(n * mem::kPage), MEM_COMMIT, PAGE_READWRITE)) {
-                NXLOG_E(kTag, "MapPhysicalMemory: committing %llx failed, error %lu", U(a), static_cast<unsigned long>(GetLastError()));
-                svc_ret(c, kernel::kOutOfMemory);
-                return;
-            }
+            // 不再在此处调用 VirtualAlloc(..., MEM_COMMIT)，仅更新内部状态表
             mem::vm_set(a, n * mem::kPage, mem::kMemAlias, kPermRW);
             i += n - 1;
         }
         it->second = static_cast<uint16_t>(it->second | add);
         g_phys_pages += static_cast<uint64_t>(std::popcount(add));
     }
+
     NXLOG_D(kTag, "MapPhysicalMemory(addr %llx, size %llx)", U(addr), U(size));
     svc_ret(c, kernel::kOk);
 }
@@ -881,11 +917,16 @@ void unmap_physical_memory(::Ctx* c) {
             else VirtualFree(reinterpret_cast<void*>(g), 0, MEM_RELEASE);
             mem::vm_set(g, kGranule, mem::kMemFree, 0);   // the granule's other pages were free already
             g_phys.erase(it);
+            g_phys_committed.erase(g);
             continue;
         }
+        auto cit = g_phys_committed.find(g);
+        const bool is_committed = (cit != g_phys_committed.end() && cit->second);
         for (uint64_t i = 0; i < kGranulePages; ++i)
             if (drop & (1u << i)) {
-                VirtualFree(reinterpret_cast<void*>(g + i * mem::kPage), static_cast<SIZE_T>(mem::kPage), MEM_DECOMMIT);
+                if (is_committed) {
+                    VirtualFree(reinterpret_cast<void*>(g + i * mem::kPage), static_cast<SIZE_T>(mem::kPage), MEM_DECOMMIT);
+                }
                 mem::vm_set(g + i * mem::kPage, mem::kPage, mem::kMemFree, 0);
             }
     }
@@ -971,6 +1012,7 @@ void svc_memory_reset_for_tests() {
     g_maps.clear();
     g_perm_locked.clear();
     g_heap_cur = 0;
+    g_phys_committed.clear();
 }
 
 }  // namespace nxrt
