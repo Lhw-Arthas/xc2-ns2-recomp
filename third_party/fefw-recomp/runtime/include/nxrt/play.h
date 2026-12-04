@@ -50,11 +50,16 @@ struct StartOptions {
     gfx::Renderer* renderer = nullptr;      // needed for the overlay and for present-mode changes; null = no graphics (unit tests)
     bool window = false;                    // a platform window exists: pump its events, capture the pointer, fullscreen, quit on close
     bool overlay = true;                    // create the F1 overlay (needs device and renderer)
+    bool external_frame_boundary = false;   // caller drives frame pacing via frame_boundary_tick() instead of GamePlay::frame_update
 };
 bool start(const StartOptions& opt);        // after nxrt::init, the renderer and the NVN back end; installs the hid input source and the hooks
 void stop();                                // saves changed settings, removes the hooks and the input source
+// Run only the frame-boundary pacing and low-latency markers (no SDL event pump, settings, or input drain).
+// Used by games without GamePlay::frame_update (e.g. XC2 3.0.1 ml::DevGraphNx::renderSyncSys).
+void frame_boundary_tick();
 void set_hud_callback(std::function<void(const gfx::HudCanvas&)> fn);   // optional foreground HUD drawn over the game frame
 uint64_t create_hud_texture_bc3(uint32_t w, uint32_t h, const void* bc3_linear, size_t bytes);  // upload BC3 texture for HudCanvas::image
+uint64_t create_hud_texture_bc7(uint32_t w, uint32_t h, const void* bc7_linear, size_t bytes);  // upload BC7 texture (menu face atlas)
 void set_picker(gfx::PickerCallbacks cb);                                // optional searchable destination picker window (e.g. F4)
 void toggle_picker();                                                    // toggle destination picker window
 bool overlay_blocks_game();                 // true while the F1 overlay (or on-screen keyboard) wants keyboard/mouse/pad input
@@ -63,6 +68,8 @@ bool overlay_blocks_game();                 // true while the F1 overlay (or on-
 // own input source (PlaySource) that already merges this, but a game whose own source replaces it (xc2_boot's LiveInput
 // does, on purpose) gets nothing from the keyboard unless it asks for this. False when play mode is not running.
 bool binding_output(uint64_t now_ns, uint64_t* buttons, float* lx, float* ly, float* rx, float* ry);
+// Activation edge counter for a play::Act slot (static_cast<int>(Act::...)), for game-side custom actions bound in F1.
+uint64_t act_activations(int act);
 
 // Hands the pointer to an external input source (xc2_boot's LiveInput turns the counts into right-stick camera
 // movement). While this is on, play mode stops capturing and releasing the mouse itself, and stops reading the
@@ -72,6 +79,9 @@ void set_external_mouse_capture(bool on);
 // Live gamepad tuning read by external input sources (e.g. xc2_boot's LiveInput). Lock-free snapshot.
 struct LivePadConfig {
     bool label_abxy = false;
+    int prompt_style = 4;                   // 0=Switch, 1=Xbox, 2=PlayStation, 3=Keyboard, 4=Auto (matches PromptStyle enum)
+    int prompt_confirm = 0;                 // [prompts] confirm: 0=South (Xbox A, PlayStation Cross), 1=East (Xbox B, PlayStation Circle)
+    int last_device = 0;                    // the device used last, for [prompts] style auto: 0 none, 1 keyboard/mouse, 2 pad (LastDevice)
     float stick_deadzone = 0.10f;
     float right_deadzone = 0.10f;
     float stick_max = 1.0f;                 // left stick outer-range scale (0.5..1.0; issue #76)
@@ -87,6 +97,30 @@ struct LivePadConfig {
     float rumble_scale = 1.0f;
 };
 LivePadConfig live_pad_config();
+
+// The binding context, for a game that knows better than the play layer when it is in a menu. Play mode normally decides this once per
+// frame from its own frame hook (GamePlay::frame_update); a game without that hook can report it here instead, once per rendered frame.
+// Nothing else changes: a binding of the given context applies, an `all` binding still applies unless the same input has a binding of
+// that context. Call it only while the game is running, from the render thread. Values are nxrt::play::Ctx (All 0, Play 1, Alt 2, Map 3,
+// Menu 4, Inspect 5); an out-of-range value is ignored.
+void set_external_context(int ctx);
+int external_context();
+
+// [prompts] style keyboard, for games that draw their own prompt glyphs (XC2): the short label of the input bound to each prompt
+// slot, in the order the game patches its button cells: A, B, X, Y, Minus, Plus, L, R, ZL, ZR, ZL2, ZR2. "" when nothing is bound.
+// Recomputed when the bindings change; `epoch` is the settings epoch it was computed for, so a caller can skip its own work while it
+// stays the same. Any thread (takes the settings lock briefly).
+struct PromptKeyLabels {
+    uint64_t epoch = 0;
+    // 0..11: the twelve button cells of the game's prompt atlases, in the order it patches them.
+    // 12..15: the axis prompts, which are not buttons: the left stick's horizontal pair, the right stick's, the d-pad's horizontal
+    // pair and its vertical pair, each written as one character per side ("AD", "JL", "ZC").
+    char label[16][16] = {};
+};
+PromptKeyLabels live_prompt_key_labels();
+// The epoch of the bindings the labels above were computed for, as a lock-free atomic: a caller that caches the labels can compare this
+// every frame and only take the (locked) snapshot above when it actually changed.
+uint64_t live_prompt_key_epoch();
 // Publishes the external input source's mapped Switch state (buttons + sticks -32767..32767) so the F1 menu's
 // gamepad navigation (- + + chord, A/B/D-pad) and Live Switch Pad Monitor work live. Returns the Switch button mask
 // currently held back from the game by the overlay (e.g. buttons still held right after closing the menu).
@@ -106,5 +140,14 @@ struct Stats {
     bool pump_thread_mismatch = false;      // the Update hook ran on another thread than start() was called on
 };
 Stats stats();
+
+// The frame clock of a game that drives the frame boundary itself (StartOptions::external_frame_boundary, one
+// frame_boundary_tick per presented frame). Stats::frames counts Update hook calls and such a game makes none, so this is
+// the pair a caller measures a frame period with. Both stay 0 until the first boundary.
+struct FrameClock {
+    uint64_t frames = 0;                    // boundary ticks, one per presented frame
+    uint64_t ns = 0;                        // when the last of them ran
+};
+FrameClock frame_clock();
 
 }  // namespace nxrt::play

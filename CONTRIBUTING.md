@@ -19,11 +19,10 @@ See [docs/BUILD.md](docs/BUILD.md). In short: a Windows toolchain (MSVC + LLVM c
 .NET SDK, Vulkan SDK, Python 3.12), your own game dump in `xc2/game/`, then
 
 ```powershell
-.\tools\build\build.ps1 -Exefs xc2\game\xc2ns301 -Run:$false `
+.\tools\build\build.ps1 -Exefs xc2\game\xc2ns301 -Run:$false -LiftOnly `
     -Modules 'main,sdk,subsdk0,subsdk1,subsdk2,subsdk3,rtld' `
-    -LiftDir xc2\build\301\lift -ObjDir xc2\build\301\obj -LibDir xc2\build\301\lib      # lift and compile the seven modules
-.\tools\build\build-boot.ps1 -Exefs xc2\game\xc2ns301 -OutDir xc2\build\301\boot `
-    -LibDir xc2\build\301\lib -MainLib xc2\build\301\lib\main.lib -Defines XC2_MODULES_7
+    -LiftDir xc2\build\301\lift -ObjDir xc2\build\301\obj -LibDir xc2\build\301\lib      # lift the seven modules
+.\tools\build\build-release.ps1      # xc2_rt.dll + the Zig-linked xc2_boot.exe (the split a package ships)
 ```
 
 ## Before you open a pull request
@@ -41,6 +40,26 @@ See [docs/BUILD.md](docs/BUILD.md). In short: a Windows toolchain (MSVC + LLVM c
   zip/tarball assets alongside the release notes.
 - Say which build you tested on, and what you measured. Numbers with a scene and a build are worth more than
   "it feels faster".
+
+## Optional gameplay enhancements & experimental features
+
+We separate optional enhancements by technical boundary rather than authorship:
+
+- **Read-only UX / accessibility overlays** (e.g. 3D navigation, voice subtitles, button prompts — read-only memory
+  inspection that never alters gameplay rules, gamepad chords, or saves) may default to ON and be exposed in the
+  launcher.
+- **Gameplay-altering / experimental features** (anything that writes game logic state, changes stock mechanics,
+  intercepts gamepad chords, or requires save guards — whether from maintainers or contributors) are welcome under
+  these four rules:
+  - **Default OFF**: disabled by default, leaving stock input, HUD, and save I/O completely untouched when off (so
+    cheats, mods, and stock play are never affected).
+  - **Self-contained module**: keep the implementation in its own files under `xc2/src/` with a single minimal entry
+    point in `xc2/src/xc2_boot.cpp` so the feature is trivial to add, disable, or remove.
+  - **Keep the launcher thin**: do not add gameplay or experimental toggles to `launcher/`. Put live toggles only in
+    the in-game F1 **Gameplay / Extras** tab, registered from the title layer rather than hardcoding game-specific UI
+    into `third_party/fefw-recomp/` or the launcher.
+  - **Unit-tested pure logic**: separate pure decision/state logic into a runtime-independent header and cover it with
+    host unit tests (`xc2/tests/` + `tools/tests/`).
 
 ## AI assistance
 

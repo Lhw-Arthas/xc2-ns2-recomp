@@ -93,6 +93,9 @@ fetches astc-encoder 5.7.0, bc7enc_rdo and the ISPC compiler into `tools/texture
 pwsh -File third_party\fefw-recomp\tools\textures\scripts\fetch_third_party.ps1
 ```
 
+**Skip this section if you only want to play.** The link in 4.3 configures its own CMake project (`xc2/release`), so
+the install path needs neither of these trees. They are for the runtime's tests and for the diagnostic build in 4.4.
+
 Then the two builds. Pass the compilers explicitly: a `clang.exe` on `PATH` otherwise wins over `clang-cl` and the
 build dies on MSVC-only flags.
 
@@ -114,11 +117,11 @@ cmake --build third_party/fefw-recomp/build/xc2-game-probe `
       --target nxrt_game_xc2ns2_core nxrt_game_xc2ns2_data
 ```
 
-The second configure is what `build-boot.ps1` expects: it links `build/xc2-game-probe/games/xc2ns2/*.lib`. It is a
+The second configure is what the diagnostic `build-boot.ps1` links against: `build/xc2-game-probe/games/xc2ns2/*.lib`. It is a
 separate build directory because the game module needs the runtime built with `NXRT_BUILD_GAMES=ON`, which the
 graphics shell above deliberately turns off.
 
-### 4.2 lift and compile the guest modules (13 s + 4 s for `main`, longer for the rest)
+### 4.2 lift the guest modules (13 s for `main`, longer for the rest)
 
 The lifter also needs the hook sites: `xc2/sites/sites-<module>.txt` ship with the repository and are picked up
 automatically. Put your own additions in `xc2/build/sites-<module>.txt`, which takes precedence — see
@@ -129,27 +132,59 @@ defaults (`build\lift`, `build\obj`, `build\lib`) are the four-module developmen
 keeps its own `-301` directories so the two never overwrite each other.
 
 ```powershell
-.\tools\build\build.ps1 -Exefs xc2\game\xc2ns301 -Run:$false `
+.\tools\build\build.ps1 -Exefs xc2\game\xc2ns301 -Run:$false -LiftOnly `
     -Modules 'main,sdk,subsdk0,subsdk1,subsdk2,subsdk3,rtld' `
     -LiftDir xc2\build\301\lift -ObjDir xc2\build\301\obj -LibDir xc2\build\301\lib
 ```
 
-The stub link at the end of `build.ps1` always fails — that is expected, `build-boot.ps1` does the real link.
+`-LiftOnly` stops after the lift and its guest-name sidecar. The link that follows compiles the lifted code itself, so
+the clang-cl objects and the stub link this script would otherwise produce are not used - and the `link failed` line
+that used to end every build is gone.
 
-### 4.3 the boot executable (~50 s)
+### 4.3 the release split (~1 min, what a package ships and what the install path links)
+
+```powershell
+.\tools\build\build-release.ps1
+```
+
+Writes `xc2\build\release\`: `xc2_rt.dll` (the runtime), `xc2_rt.map` (its linker map - the only table that can name a
+frame inside the DLL in a crash report), `xc2_boot.exe` (a stub linked by the bundled Zig against the same lifted
+libraries), `xc2_boot.names`, and the five FFmpeg DLLs `xc2_rt.dll` imports at load time. This pair, not the monolithic
+exe above, is what `tools\build\make-package.ps1` ships and what `tools\setup\xc2_setup.py` builds for a player - the
+map travels with it, because a player's crash report is where those names are needed.
+
+`tools\run\play-301.cmd` runs it from the checkout: the dev profile points at this tree, so the everyday loop and the
+player's program are the same binary.
+
+### 4.4 the monolithic exe (diagnostics only)
 
 ```powershell
 .\tools\build\build-boot.ps1 -Exefs xc2\game\xc2ns301 -OutDir xc2\build\301\boot `
     -LibDir xc2\build\301\lib -MainLib xc2\build\301\lib\main.lib -Defines XC2_MODULES_7
 ```
 
-Produces `xc2\build\301\boot\xc2_boot.exe`, which is what `tools\run\play-301.cmd` runs. Without the flags the
-script links the older four-module route into `xc2\build\boot\`.
+Links runtime, boot glue and the lifted code into one `xc2\build\301\boot\xc2_boot.exe`, with a linker map of its
+own. No install path uses it any more and no package ships it: `tools\build\build-census.ps1` builds on it, and it is
+the only build whose map names a frame inside lifted game code (`xc2_rt.dll`'s map covers the runtime half).
 
-One library comes from outside the tree: **libvpx** (BSD-3, the host VP9/VP8 decoders) is compiled into `nxrt` and
-therefore linked into this executable even though nothing in the boot stub mentions it. The script finds it through
-`VCPKG_ROOT` and the usual vcpkg install roots (`vcpkg install libvpx:x64-windows-static`); set `VCPKG_ROOT` if
-yours lives elsewhere. A runtime configured without libvpx still links, but leaves VP9 movies out.
+Two libraries come from outside the tree and are compiled into `nxrt`: **libvpx** (BSD-3, the host VP9/VP8
+decoders) and **libvorbis** + **ogg** (BSD-3, the film player's audio track). They are linked into this executable
+even though nothing in the boot stub mentions them. `runtime/cmake/media_deps.cmake` is the **one** place that
+looks for them - `VCPKG_ROOT`, the usual vcpkg install roots, or an explicit `NXRT_LIBVPX_ROOT` /
+`NXRT_VORBIS_ROOT` (`vcpkg install libvpx:x64-windows-static libvorbis:x64-windows-static`). Set `VCPKG_ROOT`
+if yours lives elsewhere, and never add a literal install path to a CMakeLists: a hardcoded one was the only reason
+the release DLL had libvorbis while the bare runtime tree did not, and it froze a cutscene (2026-11-30).
+
+A runtime configured without libvpx still links, but leaves VP9 movies out. **A runtime configured without libvorbis
+is worse than silent**: the film's audio track never advances, so it never reports end of stream, so the player's
+finish condition - which covers every track - never completes, and the scene forces its hand-back about 35 s later.
+The second cutscene of a pair then looks frozen. `xc2/release` refuses to configure without it; pass
+`-DNXRT_ALLOW_NO_VORBIS=ON` only for a deliberately silent test build.
+
+This section describes the **checkout** link. The packaged release links the split instead - a stub exe plus the
+shipped `xc2_rt.dll` (`tools/build/build-release.ps1`, and `tools/setup/xc2_setup.py` for players) - so the two
+produce different binaries and only the split one is validated. `verify-package.ps1` fails an install whose
+`xc2_boot.exe` does not import `xc2_rt.dll`.
 
 ### 4.4 shaders
 

@@ -19,18 +19,45 @@ float ease_out_cubic(float t) {
     return 1.f - inv * inv * inv;
 }
 
-std::string truncate_utf8(const std::string& s, size_t max_chars) {
-    size_t count = 0;
-    size_t i = 0;
-    while (i < s.size()) {
-        const unsigned char c = static_cast<unsigned char>(s[i]);
-        size_t len = 1;
-        if ((c & 0xE0u) == 0xC0u)      len = 2;
-        else if ((c & 0xF0u) == 0xE0u) len = 3;
-        else if ((c & 0xF8u) == 0xF0u) len = 4;
-        if (count >= max_chars) return s.substr(0, i) + "...";
-        i += std::min(len, s.size() - i);
-        ++count;
+// Truncate by display width rather than by codepoint count: 28 CJK ideographs and 56 Latin letters
+// both fill the same 56-unit line, and a mixed line is cut where the space actually runs out. The old
+// version counted codepoints and picked the cap from the configured language, which is wrong for any
+// pack that is not one of the four built-in ones.
+std::string truncate_units(const std::string& s, size_t max_units) {
+    size_t total = 0;
+    for (size_t i = 0; i < s.size();) {
+        uint32_t cp = 0;
+        i += utf8_decode(s, i, cp);
+        total += is_wide_codepoint(cp) ? 2u : 1u;
+    }
+    if (total <= max_units) return s;
+
+    if (!is_rtl_text(s)) {
+        size_t units = 0;
+        size_t i = 0;
+        while (i < s.size()) {
+            uint32_t cp = 0;
+            const size_t len = utf8_decode(s, i, cp);
+            const size_t w = is_wide_codepoint(cp) ? 2u : 1u;
+            if (units + w > max_units) return s.substr(0, i) + "...";
+            units += w;
+            i += len;
+        }
+        return s;
+    }
+    // Right-to-left text in visual order: the head of the string is the end of the sentence, so keep
+    // the tail (where the sentence starts) and put the ellipsis on the left where it was cut.
+    size_t units = 0;
+    size_t end = s.size();
+    while (end > 0) {
+        size_t start = end - 1;
+        while (start > 0 && (static_cast<unsigned char>(s[start]) & 0xC0u) == 0x80u) --start;
+        uint32_t cp = 0;
+        utf8_decode(s, start, cp);
+        const size_t w = is_wide_codepoint(cp) ? 2u : 1u;
+        if (units + w > max_units) return "..." + s.substr(end);
+        units += w;
+        end = start;
     }
     return s;
 }
@@ -92,12 +119,29 @@ void VoiceDirector::process_event(const VoiceTriggerEvent& ev, const GameStateSn
         }
     }
 
-    // 1. Blacklist filter
-    if (cue->priority == VoicePriority::P3_Blacklist) return;
+    // 1. Short-vocalisation filter. P3 used to be dropped outright; the packs now keep the grunts and
+    //    battle barks ("やっ！", "くらえっ！", "避けんなよ！"), which are real lines for anyone who does not
+    //    speak Japanese, so they follow the density setting instead: full shows them, minimal/balanced do not.
+    if (cue->priority == VoicePriority::P3_Blacklist && density_ != VoiceDensity::Full) return;
 
     // 2. Player density filter
     if (density_ == VoiceDensity::Minimal && cue->priority != VoicePriority::P0_StoryAndBanter) return;
     if (density_ == VoiceDensity::Balanced && cue->priority == VoicePriority::P2_AmbientCombat) return;
+
+    // 3. Per-speaker bark pacing: a battle vocalisation may repeat hundreds of times in a fight, and two
+    //    different speakers can trade them back and forth. One bark per speaker per 2.5 s is enough to
+    //    read; everything else is dropped before it can churn the card strip.
+    if (cue->priority == VoicePriority::P3_Blacklist) {
+        const uint16_t bark_sp = cue->speaker_id ? cue->speaker_id : ev.speaker_id;
+        auto it = last_sp_p3_time_.find(bark_sp);
+        if (it != last_sp_p3_time_.end() && (clock_sec_ - it->second) < kBarkP3CdSec) {
+            if (debug_log_missing_) {
+                NXLOG_I(kTag, "[DropP3Cd] event='%s' sp=%u", ev.event_name, bark_sp);
+            }
+            return;
+        }
+        last_sp_p3_time_[bark_sp] = clock_sec_;
+    }
 
     const uint16_t sp_id = cue->speaker_id ? cue->speaker_id : ev.speaker_id;
     const SpeakerInfo* sp = db_->find_speaker(sp_id);
@@ -112,7 +156,7 @@ void VoiceDirector::process_event(const VoiceTriggerEvent& ev, const GameStateSn
         return;
     }
 
-    // 3. Per-speaker semantic deduplication (0.8s) so the same character never double-triggers,
+    // 4. Per-speaker semantic deduplication (0.8s) so the same character never double-triggers,
     //    while teammate call-and-response (e.g. Driver Break -> Blade follow-up) is never swallowed.
     if (cue->tag != SemanticTag::None && cue->tag != SemanticTag::Banter) {
         const uint32_t key = (static_cast<uint32_t>(sp_id) << 8) | static_cast<uint32_t>(cue->tag);
@@ -126,7 +170,7 @@ void VoiceDirector::process_event(const VoiceTriggerEvent& ev, const GameStateSn
         last_sp_tag_time_[key] = clock_sec_;
     }
 
-    // 4. Per-speaker P2 ambient combat pacing (1.2s) so battle-start/encouragement back-and-forth
+    // 5. Per-speaker P2 ambient combat pacing (1.2s) so battle-start/encouragement back-and-forth
     //    between different teammates (e.g. Rex -> Nia) is never swallowed.
     if (cue->priority == VoicePriority::P2_AmbientCombat) {
         auto it = last_sp_p2_time_.find(sp_id);
@@ -161,12 +205,21 @@ void VoiceDirector::enqueue_combat(const CueEntry& cue, const SpeakerInfo* sp, f
     // Always display the character's actual spoken line (text_full) rather than the generic tactical summary
     // (text_compact); semantic tactical tags (必杀就绪 / 破防 / 倒地 / 危机) are already shown as header badges.
     const std::string& raw_text = !cue.text_full.empty() ? cue.text_full : cue.text_compact;
-    const size_t max_chars = (state_.ui_lang == VoiceUILang::En) ? 56 : 28;
-    const std::string text = truncate_utf8(raw_text, max_chars);
-    const float target_dur = std::max(dur_hint, 2.2f);
+    // The renderer word-wraps the line into the card now, so there is no per-line cut at 56 units any more.
+    // Keep a generous ceiling only so a pathological pack cannot push a megabyte into one card.
+    const std::string text = truncate_units(raw_text, 600);
+    // A two- or three-line line needs longer on screen than the old one-liner: scale with the read time,
+    // but stay inside the same 2.2..6.5 s window the bottom bar uses.
+    const bool is_bark = (cue.priority == VoicePriority::P3_Blacklist);
+    const float read_est = estimate_read_seconds(raw_text);
+    // A one-word battle vocalisation should not sit on screen as long as a line of dialogue.
+    const float target_dur = is_bark
+                                 ? std::clamp(dur_hint + 0.7f, 1.2f, 2.2f)
+                                 : std::clamp(std::max(dur_hint, read_est * 0.55f + 1.0f), 2.2f, 6.5f);
 
-    // Check Driver + Blade partner merge within 2.0s
-    if (sp && sp->partner_id != 0) {
+    // Check Driver + Blade partner merge within 2.0s. A bark never merges onto a partner card: it would
+    // reset that line's timer and make a real reply look like it came with the grunt.
+    if (sp && sp->partner_id != 0 && !is_bark) {
         for (auto& card : state_.combat_cards) {
             if (!card.exiting && card.partner_speaker_id == 0 &&
                 card.primary_speaker_id == sp->partner_id &&
@@ -193,6 +246,8 @@ void VoiceDirector::enqueue_combat(const CueEntry& cue, const SpeakerInfo* sp, f
         if (!c.exiting) ++active_cnt;
     }
     if (active_cnt >= kMaxCombatCards) {
+        // A bark never pushes a real line out of the strip: when the cards are full it is simply dropped.
+        if (is_bark) return;
         for (auto& c : state_.combat_cards) {
             if (!c.exiting) {
                 c.exiting = true;
@@ -231,8 +286,7 @@ void VoiceDirector::enqueue_combat(const CueEntry& cue, const SpeakerInfo* sp, f
 
 void VoiceDirector::enqueue_exploration(const CueEntry& cue, const SpeakerInfo* sp, float dur_hint) {
     const std::string& text = !cue.text_full.empty() ? cue.text_full : cue.text_compact;
-    const float sec_per_cp = (state_.ui_lang == VoiceUILang::En) ? 0.075f : 0.16f;
-    const float est = std::min(6.5f, static_cast<float>(count_utf8_codepoints(text)) * sec_per_cp + 1.4f);
+    const float est = std::min(6.5f, estimate_read_seconds(text) + 1.4f);
     const float target_dur = std::max(dur_hint, est);
 
     ActiveVoiceCard line;

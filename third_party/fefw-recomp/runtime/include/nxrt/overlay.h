@@ -73,16 +73,36 @@ struct HudCanvas {
 // Lightweight game-agnostic searchable destination picker window (toggled by caller, e.g. F4).
 struct PickerItem {
     uint64_t id = 0;
-    uint8_t group = 0;     // 0 = Landmark / Skip-Travel, 1 = NPC
+    uint8_t group = 0;     // 0 = Landmark / Skip-Travel, 1 = NPC, 2 = Treasure Chest
+    uint8_t status = 0;    // 0 = normal/none, 1 = unopened, 2 = opened, 3 = unknown
     float dist = 0.f;
     std::string name;
     std::string detail;
+};
+
+struct PickerStrings {
+    std::string title = "3D Navigation Target  [F4 / ZL+R3]";
+    std::string active_pin_prefix = "Custom Pin:";
+    std::string clear_pin_btn = "[X] Resume Quest Tracking";
+    std::string search_hint = "Search landmarks, NPCs, chests...";
+    std::string tab_all = "All";
+    std::string tab_landmarks = "Landmarks";
+    std::string tab_npcs = "NPCs";
+    std::string tab_chests = "Chests";
+    std::string tab_switch_hint = "  [L / R]";
+    std::string hide_opened_chests = "Hide opened chests";
+    std::string status_unopened = "Unopened";
+    std::string status_opened = "Opened";
+    std::string status_unknown = "Unknown";
+    std::string empty_list = "No matching targets on this map";
+    std::string footer_hint = "[A/Enter] Go   [L/R] Tab   [X] Clear Pin   [B/Esc/ZL+R3] Close";
 };
 
 struct PickerCallbacks {
     std::function<void(std::vector<PickerItem>& out_items, bool& out_has_pin, std::string& out_pin_name)> query;
     std::function<void(uint64_t id)> select;
     std::function<void()> clear;
+    PickerStrings strings;
 };
 
 class Overlay {
@@ -164,6 +184,9 @@ public:
     // Upload a linear BC3 (DXT5) texture for foreground HudCanvas::image / image_rounded (owned until Overlay shutdown).
     // Returns an opaque non-zero ImTextureID handle, or 0 on failure.
     uint64_t create_hud_texture_bc3(uint32_t w, uint32_t h, const void* bc3_linear, size_t bytes);
+    // Upload a linear BC7 (BPTC) texture. The menu face atlas (/menu/image/mnu_face.wilay) is stored this way, so the
+    // DLC and Switch 2 Edition blades only have a portrait here.
+    uint64_t create_hud_texture_bc7(uint32_t w, uint32_t h, const void* bc7_linear, size_t bytes);
 
     // Optional searchable destination picker window (toggled independently of F1, e.g. F4).
     void set_picker(PickerCallbacks cb);
@@ -178,6 +201,8 @@ public:
 
 private:
     Overlay() = default;
+    // Shared body of create_hud_texture_bc3/bc7: vk_format is a VkFormat (kept as uint32_t so this header stays free of vulkan).
+    uint64_t create_hud_texture_bc(uint32_t w, uint32_t h, const void* linear, size_t bytes, uint32_t vk_format, const char* label);
     struct Impl;
     Impl* impl_ = nullptr;
 };

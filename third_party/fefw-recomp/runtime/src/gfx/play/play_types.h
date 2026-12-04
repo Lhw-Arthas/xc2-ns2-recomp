@@ -214,8 +214,16 @@ enum class PromptStyle : uint8_t { Switch = 0, Xbox, PlayStation, Keyboard, Auto
 constexpr int kPromptStyleCount = 5;
 const char* prompt_style_name(PromptStyle s);          // "switch" "xbox" "playstation" "keyboard" "auto"
 bool parse_prompt_style(const std::string& s, PromptStyle* out);   // case-insensitive; also accepts ps, ps4, ps5, dualsense, kbm, keyboard_mouse, mouse
+// Which physical button confirms outside battle on a pad that is not a Switch pad (issue #146): South (the Xbox A, the PlayStation Cross;
+// the default and what every build before had) or East (the PlayStation Circle of the Japanese convention, the Xbox B). The pad mapping
+// and the glyphs both follow it, so the icon always names the button that works. Inside battle the diamond stays positional.
+enum class ConfirmButton : uint8_t { South = 0, East };
+constexpr int kConfirmButtonCount = 2;
+const char* confirm_button_name(ConfirmButton c);                    // "south" "east"
+bool parse_confirm_button(const std::string& s, ConfirmButton* out);   // case-insensitive; also accepts a, b, cross, circle, x, o
 struct PromptSettings {
     PromptStyle style = PromptStyle::Auto;     // follows the last used device: keyboard icons until a pad is used (or when none is connected)
+    ConfirmButton confirm = ConfirmButton::South;   // [prompts] confirm: South keeps the pre-#146 behaviour
 };
 
 // ---- frame rate counter ------------------------------------------------------------------------------------------------------------
@@ -248,7 +256,8 @@ struct Game3dSettings {
     std::string fsr_version = "3.1";    // "3.1" | "4.1" | "2.3"
     double sharpness = 0.5;             // [dlss] sharpness (0.0..1.0)
     std::string dlss_preset = "default";   // [dlss] preset: "default" | "J" | "K" | "L" | "M" (live)
-    int out_height = 0;                    // the output resolution ([am] resolution, 16:9): 1080 / 1440 / 2160; 0 = as in the ini (restart)
+    std::string out_res;                   // [am] resolution ("", "1920x1080", "3440x1440", ...); empty = auto display/window (restart)
+    std::string ultrawide = "auto";        // [xc2] ultrawide: "auto" | "off" (restart)
     std::string capture = "auto";          // [nvn] mirror_capture: "auto" | "on" | "off" (restart)
 };
 
@@ -316,6 +325,23 @@ struct GameDefaultChange {
     const char* to;
 };
 struct GameVocabulary;
+// A live boolean nxrt.ini toggle contributed by the title layer to the F1 Gameplay / Extras tab.
+struct GameToggle {
+    const char* id = nullptr;             // unique ImGui widget id ("party_sw")
+    const char* section = nullptr;        // nxrt.ini section ("xc2")
+    const char* key = nullptr;            // nxrt.ini key ("party_switch")
+    bool default_val = false;             // fallback when key is absent
+    const char* label_zh = nullptr;       // Chinese row label (UTF-8)
+    const char* label_en = nullptr;       // English row label (UTF-8)
+    const char* desc_zh = nullptr;        // Chinese description (UTF-8)
+    const char* desc_en = nullptr;        // English description (UTF-8)
+    const char* on_notice_zh = nullptr;   // optional toast when turned on
+    const char* on_notice_en = nullptr;   // optional toast when turned on
+    const char* off_notice_zh = nullptr;  // optional toast when turned off
+    const char* off_notice_en = nullptr;  // optional toast when turned off
+    bool experimental = true;             // true = gameplay-altering / experimental; false = read-only UX enhancement
+};
+
 struct GameDefaults {
     const char* settings_text = "";                  // the factory settings file
     int defaults_rev = 0;                            // the [meta] defaults_rev this build writes; bump it together with a new addition
@@ -324,6 +350,8 @@ struct GameDefaults {
     const GameVocabulary* vocabulary = nullptr;      // the names of the action and context slots (below)
     const struct GameDefaultChange* changes = nullptr;
     unsigned change_count = 0;
+    const GameToggle* toggles = nullptr;             // title-registered live toggles for F1 Gameplay / Extras tab
+    unsigned toggle_count = 0;
 };
 const GameDefaults* game_defaults();                 // the registered game's, or nullptr
 

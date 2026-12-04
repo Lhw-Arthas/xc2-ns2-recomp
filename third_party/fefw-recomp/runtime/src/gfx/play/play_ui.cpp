@@ -19,6 +19,7 @@
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "nxrt/audio_sink.h"
+#include "nxrt/config.h"
 #include "nxrt/extras.h"
 #include "extras/hdr_pattern.h"
 #include "extras/temporal.h"
@@ -65,9 +66,20 @@ constexpr const char* kWindowModeKeys[kWindowModeCount] = {"windowed", "borderle
 constexpr const char* kWindowModeZh[kWindowModeCount] = {"窗口模式", "无边框全屏", "独占全屏"};
 constexpr const char* kWindowModeEn[kWindowModeCount] = {"Windowed", "Borderless", "Exclusive"};
 
-constexpr int kSizePresets[][2] = {{0, 0}, {1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3840, 2160}};
-constexpr const char* kSizeLabelsZh[] = {"自动 (显示器 / 上限 1440p)", "1280 x 720", "1600 x 900", "1920 x 1080", "2560 x 1440", "3840 x 2160"};
-constexpr const char* kSizeLabelsEn[] = {"Auto (Display / max 1440p)", "1280 x 720", "1600 x 900", "1920 x 1080", "2560 x 1440", "3840 x 2160"};
+constexpr int kSizePresets[][2] = {
+    {0, 0},       {1280, 720},  {1600, 900},  {1920, 1080}, {2560, 1440}, {3840, 2160},
+    {1920, 1200}, {2560, 1600}, {2560, 1080}, {3440, 1440}, {3840, 1600},
+};
+constexpr const char* kSizeLabelsZh[] = {
+    "自动 (显示器 / 上限 1440p)", "1280 x 720 (16:9)",  "1600 x 900 (16:9)",  "1920 x 1080 (16:9)",
+    "2560 x 1440 (16:9)",         "3840 x 2160 (16:9)",  "1920 x 1200 (16:10)", "2560 x 1600 (16:10)",
+    "2560 x 1080 (21:9)",         "3440 x 1440 (21:9)",  "3840 x 1600 (24:10)",
+};
+constexpr const char* kSizeLabelsEn[] = {
+    "Auto (Display / max 1440p)", "1280 x 720 (16:9)",  "1600 x 900 (16:9)",  "1920 x 1080 (16:9)",
+    "2560 x 1440 (16:9)",         "3840 x 2160 (16:9)",  "1920 x 1200 (16:10)", "2560 x 1600 (16:10)",
+    "2560 x 1080 (21:9)",         "3440 x 1440 (21:9)",  "3840 x 1600 (24:10)",
+};
 constexpr int kSizePresetCount = static_cast<int>(sizeof kSizePresets / sizeof kSizePresets[0]);
 
 constexpr int kFpsChoices[] = {-1, 0, 30, 60, 72, 90, 120, 144, 165, 240, 360};
@@ -219,7 +231,7 @@ struct Page {
     double monitors_at = -1e9;
     std::vector<std::string> audio_devices;
     bool audio_loaded = false;
-    int active_tab = 0;   // 0 Display, 1 Graphics, 2 Audio, 3 Controls, 4 Overlay
+    int active_tab = 0;   // 0 Display, 1 Graphics, 2 Audio, 3 Controls, 4 Gameplay, 5 Overlay
 };
 
 void mark(Page& p) { p.dirty = true; }
@@ -902,21 +914,54 @@ void tab_display(const LiveStatus& live, Page& p, float bottom_h) {
     pane_begin("tab_display", bottom_h);
 
     card_group("窗口与输出", "Window & Output");
-    {   // the output resolution: what the game renders its final picture at (and is told its TV is, [am] resolution); the upscaler
-        // modes on the Graphics page are shares of it. Not the window: a 4K output in a smaller window is scaled down to it.
-        static constexpr int kOutH[] = {1080, 1440, 2160};
-        static constexpr const char* kOutZh[] = {"1920x1080 (1080p)", "2560x1440 (1440p)", "3840x2160 (4K)"};
-        static constexpr const char* kOutEn[] = {"1920x1080 (1080p)", "2560x1440 (1440p)", "3840x2160 (4K)"};
-        int oi = 0;
-        for (int i = 0; i < 3; ++i)
-            if (std::abs(kOutH[i] - p.edit.game3d.out_height) < std::abs(kOutH[oi] - p.edit.game3d.out_height)) oi = i;
-        if (card_choice("out_res", "输出分辨率", "Output resolution",
-                        "游戏最终画面的分辨率（相当于主机所接电视的分辨率）。「画质」页的超分模式按它的百分比渲染 3D 场景。通常设为显示器的分辨率；它与窗口大小无关，窗口更小时画面会缩小显示。重启后生效。",
-                        "The resolution the game renders its final picture at (the TV resolution the console would be connected to). The "
-                        "upscaler modes on the Graphics page render the 3D scene at a share of it. Usually your monitor's resolution; it is "
-                        "not the window size - a smaller window shows it scaled down. Takes effect after a restart.",
-                        &oi, kOutZh, kOutEn, 3, true)) {
-            p.edit.game3d.out_height = kOutH[oi];
+    {   // the output resolution: what the game renders its final picture at (and initial window size); the upscaler
+        // modes on the Graphics page are shares of it. Not the window when smaller: a 4K output in a smaller window scales down.
+        static constexpr const char* kOutKeys[] = {
+            "", "1920x1080", "2560x1440", "3840x2160",
+            "1920x1200", "2560x1600",
+            "2560x1080", "3440x1440", "3840x1600", "5120x1440",
+        };
+        static constexpr const char* kOutZh[] = {
+            "自动 (跟随显示器 / 窗口)", "1920x1080 (16:9)", "2560x1440 (16:9)", "3840x2160 (4K 16:9)",
+            "1920x1200 (16:10)",          "2560x1600 (16:10)",
+            "2560x1080 (21:9)",           "3440x1440 (21:9)",  "3840x1600 (24:10)", "5120x1440 (32:9)",
+        };
+        static constexpr const char* kOutEn[] = {
+            "Auto (Display / Window)", "1920x1080 (16:9)", "2560x1440 (16:9)", "3840x2160 (4K 16:9)",
+            "1920x1200 (16:10)",       "2560x1600 (16:10)",
+            "2560x1080 (21:9)",        "3440x1440 (21:9)",  "3840x1600 (24:10)", "5120x1440 (32:9)",
+        };
+        std::vector<std::string> keys(kOutKeys, kOutKeys + (sizeof kOutKeys / sizeof kOutKeys[0]));
+        std::vector<std::string> labels;
+        labels.reserve(keys.size() + 1);
+        for (size_t i = 0; i < keys.size(); ++i) labels.emplace_back(g_zh ? kOutZh[i] : kOutEn[i]);
+        int oi = -1;
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (p.edit.game3d.out_res == keys[i]) { oi = static_cast<int>(i); break; }
+        }
+        if (oi < 0) {
+            oi = static_cast<int>(keys.size());
+            keys.push_back(p.edit.game3d.out_res);
+            labels.push_back(p.edit.game3d.out_res);
+        }
+        if (card_choice_vec("out_res", "输出分辨率", "Output resolution",
+                            "游戏最终画面的分辨率（支持 16:9、16:10、21:9、24:10 与 32:9；选「自动」则按当前显示器/窗口比例自适应）。「画质」页的超分模式按它的百分比渲染 3D 场景。重启后生效。",
+                            "The resolution the game renders its final picture at (supports 16:9, 16:10, 21:9, 24:10 and 32:9; Auto follows the display/window size). The upscaler renders 3D scenes as a share of it. Takes effect after a restart.",
+                            &oi, labels, true)) {
+            p.edit.game3d.out_res = keys[static_cast<size_t>(oi)];
+            mark(p);
+        }
+    }
+
+    {
+        static constexpr const char* kUwZh[] = {"自动 (超宽 / 16:10 自适应)", "关闭 (锁定 16:9)"};
+        static constexpr const char* kUwEn[] = {"Auto (Ultrawide / 16:10 adaptive)", "Off (Lock 16:9)"};
+        int uwi = (p.edit.game3d.ultrawide == "off") ? 1 : 0;
+        if (card_choice("uw_mode", "超宽屏 / 非 16:9 自适应", "Ultrawide / non-16:9 adaptive",
+                        "当屏幕或窗口宽于/窄于 16:9（如 21:9、32:9 或 16:10）时，3D 场景按实际视野比例铺满，2D 界面、HUD、菜单与 CG 影片保持居中 16:9 并在两侧或上下留黑边。关闭则始终按 16:9 渲染。重启后生效。",
+                        "When the display or window is wider or taller than 16:9 (e.g. 21:9, 32:9 or 16:10), 3D scenes fill the active aspect ratio while 2D UI, HUD, menus and CG movies stay centered at 16:9 with black bars. Off forces 16:9. Takes effect after a restart.",
+                        &uwi, kUwZh, kUwEn, 2, true)) {
+            p.edit.game3d.ultrawide = (uwi == 1) ? "off" : "auto";
             mark(p);
         }
     }
@@ -969,9 +1014,9 @@ void tab_display(const LiveStatus& live, Page& p, float bottom_h) {
         }
     }
 
-    if (card_toggle("keep_ar", "保持 16:9 画面比例", "Keep 16:9 aspect ratio",
-                    "在非 16:9 屏幕上两侧/上下留黑边，避免画面拉伸变形。点击应用后实时生效。",
-                    "Letterbox / pillarbox on non-16:9 displays instead of stretching. Applies live.", &d.keep_aspect)) {
+    if (card_toggle("keep_ar", "保持画面比例", "Keep aspect ratio",
+                    "按当前输出比例居中显示（超宽屏或 16:10 下保持实际画面比例，16:9 模式下保留黑边），避免窗口缩放导致拉伸变形。点击应用后实时生效。",
+                    "Letterbox / pillarbox to preserve the active output aspect ratio instead of stretching. Applies live.", &d.keep_aspect)) {
         mark(p);
     }
 
@@ -1410,12 +1455,47 @@ void tab_controls(UiHost& host, const LiveStatus& live, Page& p, float bottom_h)
 
     pane_begin("tab_controls", bottom_h);
 
-    card_group("手柄参数设置 (应用后实时生效)", "Gamepad Tuning (Live)");
-    if (card_toggle("abxy_lbl", "按键按标识映射 (Xbox A = Switch A)", "Buttons by label (A=A)",
-                    "开启：Xbox 手柄下键 A 对应 Switch A（确认）、右键 B 对应取消。关闭：按任天堂物理位置，右键对应 A（确认）、下键对应 B（取消）。",
-                    "On: Xbox bottom A acts as Switch A. Off: Nintendo positional layout (east button = Switch A).",
-                    &pad.label_abxy, false, true)) {
-        mark(p);
+    card_group("手柄参数设置 (实时生效)", "Gamepad Tuning (Live)");
+    {
+        static const char* const kPromptZh[] = {"自动识别 (推荐)", "任天堂 Switch", "微软 Xbox", "索尼 PlayStation", "键盘鼠标"};
+        static const char* const kPromptEn[] = {"Auto (recommended)", "Nintendo Switch", "Xbox", "PlayStation", "Keyboard & Mouse"};
+        int ps_idx = 0;
+        switch (p.edit.prompts.style) {
+            case PromptStyle::Switch:      ps_idx = 1; break;
+            case PromptStyle::Xbox:        ps_idx = 2; break;
+            case PromptStyle::PlayStation: ps_idx = 3; break;
+            case PromptStyle::Keyboard:    ps_idx = 4; break;
+            default:                       ps_idx = 0; break;
+        }
+        if (card_choice("prompt_style", "手柄类型 / 按键提示", "Controller / Prompts",
+                        "只需选择你正在使用的手柄（或保持自动识别）。微软/索尼手柄在菜单与大地图自动采用 A/× 确定、B/○ 取消，进入战斗后自动切换为与手柄位置对齐的菱形战技盘与 QTE 提示；选「键盘鼠标」则每个按键提示直接显示你在控制设置里绑定的键（如 E、空格、鼠标左键），改键后立即跟随。切换立即生效。",
+                        "Pick your controller (or leave on Auto). Xbox/PlayStation use A/Cross to confirm and B/Circle to cancel outside battle, and automatically align battle arts diamond & QTE prompts in combat. Keyboard & Mouse shows the key you bound for each button instead of a pad glyph, and follows a rebind at once.",
+                        &ps_idx, kPromptZh, kPromptEn, 5, false, true)) {
+            static const PromptStyle kMap[] = {PromptStyle::Auto, PromptStyle::Switch, PromptStyle::Xbox, PromptStyle::PlayStation,
+                                               PromptStyle::Keyboard};
+            p.edit.prompts.style = kMap[ps_idx];
+            p.edit.pad.label_abxy = false;
+            Settings cur = host.settings();
+            cur.prompts.style = p.edit.prompts.style;
+            cur.pad.label_abxy = false;
+            host.apply(cur);
+        }
+        // Issue #146: which button confirms on a pad that is not a Switch pad. The pad mapping and the glyphs both follow this, so the
+        // icon on screen always names the button that works. Hidden for the Switch style, where the diamond is the console's own.
+        if (p.edit.prompts.style != PromptStyle::Switch && p.edit.prompts.style != PromptStyle::Keyboard) {
+            static const char* const kConfirmZh[] = {"南侧确认 (A / ✕)", "东侧确认 (B / ○)"};
+            static const char* const kConfirmEn[] = {"South confirms (A / Cross)", "East confirms (B / Circle)"};
+            int cf_idx = (p.edit.prompts.confirm == ConfirmButton::East) ? 1 : 0;
+            if (card_choice("prompt_confirm", "确认键", "Confirm button",
+                            "非 Switch 手柄在菜单与野外用哪个键确认：南侧是 Xbox A / PlayStation ✕（默认，与之前所有版本一致），东侧是 Xbox B / PlayStation ○（日式习惯）。手柄映射和屏幕上的按键图标会一起改，选完立即生效；战斗里的战技盘与 QTE 始终按菱形位置排列，不受此项影响。",
+                            "On a pad that is not a Switch pad, which button confirms in menus and the field: South is the Xbox A / PlayStation Cross (the default, as every build before), East is the Xbox B / PlayStation Circle (the Japanese convention). The pad mapping and the on-screen icons change together and take effect at once; the battle arts diamond and QTE stay positional either way.",
+                            &cf_idx, kConfirmZh, kConfirmEn, 2, false, true)) {
+                p.edit.prompts.confirm = (cf_idx == 1) ? ConfirmButton::East : ConfirmButton::South;
+                Settings cur = host.settings();
+                cur.prompts.confirm = p.edit.prompts.confirm;
+                host.apply(cur);
+            }
+        }
     }
     if (card_slider_f("ls_dz", "左摇杆死区", "Left stick dead zone",
                       "过滤左摇杆（移动）中心轻微漂移，数值越大需要推得越远才开始响应。",
@@ -1543,10 +1623,20 @@ void tab_controls(UiHost& host, const LiveStatus& live, Page& p, float bottom_h)
             Act::BtnL, Act::BtnR, Act::BtnZL, Act::BtnZR,
             Act::DpadUp, Act::DpadDown, Act::DpadLeft, Act::DpadRight,
             Act::BtnPlus, Act::BtnMinus, Act::BtnLStick, Act::BtnRStick,
+            Act::SetA1, Act::SetA2, Act::SetA3, Act::SetA4,
+        };
+        auto is_game_labeled = [](Act a) {
+            const GameVocabulary* v = game_vocabulary();
+            if (!v || !v->labels) return false;
+            for (unsigned i = 0; i < v->label_count; ++i)
+                if (v->labels[i].act == a && v->labels[i].label) return true;
+            return false;
         };
         int shown = 0;
         int erase_at = -1;
         for (Act a : kOrder) {
+            if ((a == Act::SetA1 || a == Act::SetA2 || a == Act::SetA3 || a == Act::SetA4) && !is_game_labeled(a))
+                continue;
             std::vector<int> rows;
             for (int i = 0; i < static_cast<int>(p.edit.bindings.size()); ++i) {
                 const Binding& b = p.edit.bindings[static_cast<std::size_t>(i)];
@@ -1595,7 +1685,74 @@ void tab_controls(UiHost& host, const LiveStatus& live, Page& p, float bottom_h)
     pane_end(live);
 }
 
-// ---- Tab 4: Overlay, Hotkeys & Language ---------------------------------------------------------------------------------------------
+// ---- Tab 4: Gameplay & Extras (runtime save safety + title-registered live toggles) ------------------------------------------------
+void tab_gameplay(const LiveStatus& live, Page& p, float bottom_h) {
+    pane_begin("tab_gameplay", bottom_h);
+
+    auto draw_game_toggles = [&](bool experimental, const char* zh_group, const char* en_group) {
+        const GameDefaults* gd = game_defaults();
+        if (!gd || !gd->toggles || gd->toggle_count == 0) return;
+        bool any = false;
+        for (unsigned i = 0; i < gd->toggle_count; ++i) {
+            const GameToggle& t = gd->toggles[i];
+            if (t.id && t.section && t.key && t.experimental == experimental) {
+                any = true;
+                break;
+            }
+        }
+        if (!any) return;
+        card_group(zh_group, en_group);
+        for (unsigned i = 0; i < gd->toggle_count; ++i) {
+            const GameToggle& t = gd->toggles[i];
+            if (!t.id || !t.section || !t.key || t.experimental != experimental) continue;
+            bool val = config_get_bool(t.section, t.key, t.default_val);
+            const char* lzh = t.label_zh ? t.label_zh : t.key;
+            const char* len = t.label_en ? t.label_en : lzh;
+            const char* dzh = t.desc_zh ? t.desc_zh : "";
+            const char* den = t.desc_en ? t.desc_en : dzh;
+            if (card_toggle(t.id, lzh, len, dzh, den, &val, false, true)) {
+                std::string err;
+                if (!config_write(t.section, t.key, val ? "true" : "false", &err)) {
+                    set_notice(p, std::string(tr("无法写入 ", "Could not save ")) + t.key + ": " + err, true);
+                } else {
+                    const char* nzh = val ? t.on_notice_zh : t.off_notice_zh;
+                    const char* nen = val ? t.on_notice_en : t.off_notice_en;
+                    if (nzh || nen) {
+                        set_notice(p, tr(nzh ? nzh : nen, nen ? nen : nzh), false);
+                    } else {
+                        set_notice(p, std::string(tr(lzh, len)) + (val ? tr(" 已开启", " on") : tr(" 已关闭", " off")), false);
+                    }
+                }
+            }
+        }
+    };
+
+    draw_game_toggles(false, "游戏体验增强 (实时生效)", "Game Enhancements (Live)");
+    draw_game_toggles(true, "实验性玩法功能 (实时生效)", "Experimental Gameplay (Live)");
+
+    card_group("存档与系统 (实时生效)", "Save & System (Live)");
+    {
+        bool backups = config_get_bool("fs", "save_backups", true);
+        if (card_toggle("save_bak", "自动备份存档", "Save backups",
+                        "每次存档前，把整个存档文件夹复制到旁边的 save_backups 里一个以日期时间命名的文件夹：保留最近 10 份，以及最近 7 个游玩日每天一份。"
+                        "要回到某份存档，把其中一个文件夹里的全部内容复制到 save 文件夹并覆盖。写入 [fs] save_backups，实时生效。",
+                        "Before each save, the save folder as it was is copied to a folder named by date and time, in save_backups next "
+                        "to it: the last 10, plus one for each of the last 7 days you played. To go back, copy everything inside one "
+                        "of those folders into the save folder and replace. Writes [fs] save_backups; applies live.",
+                        &backups, false, true)) {
+            std::string err;
+            if (!config_write("fs", "save_backups", backups ? "true" : "false", &err)) {
+                set_notice(p, tr("无法写入 save_backups：", "Could not save save_backups: ") + err, true);
+            } else {
+                set_notice(p, backups ? tr("自动备份存档已开启", "Save backups on") : tr("自动备份存档已关闭", "Save backups off"), false);
+            }
+        }
+    }
+
+    pane_end(live);
+}
+
+// ---- Tab 5: Overlay, Hotkeys & Language ---------------------------------------------------------------------------------------------
 void tab_overlay(UiHost& host, const LiveStatus& live, Page& p, float bottom_h) {
     const FpsSettings fps = host.settings().fps;
 
@@ -1695,6 +1852,7 @@ void draw_category_tabs(Page& p) {
         {"画质", "Graphics"},
         {"音频", "Audio"},
         {"控制", "Controls"},
+        {"玩法", "Gameplay"},
         {"界面与快捷键", "Overlay"},
     };
     constexpr int kTabCount = static_cast<int>(sizeof kTabs / sizeof kTabs[0]);
@@ -1776,6 +1934,7 @@ void draw_settings_page(UiHost& host) {
         case 1: tab_graphics(live, p, bottom_h); break;
         case 2: tab_audio(live, p, bottom_h); break;
         case 3: tab_controls(host, live, p, bottom_h); break;
+        case 4: tab_gameplay(live, p, bottom_h); break;
         default: tab_overlay(host, live, p, bottom_h); break;
     }
 

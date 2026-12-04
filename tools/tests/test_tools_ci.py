@@ -54,12 +54,34 @@ class ShaderAndCiToolsTests(unittest.TestCase):
         self.assertTrue(scan("AGENTS.md", "E:\\XC2\\dev\\work"))
         self.assertTrue(scan("AGENTS.md", "E:\\XC2-onboarding.md"))
         self.assertTrue(scan("tools/build/x.ps1", "E:\\Tools\\dev\\zig"))
+        # Forward slashes: what a CMakeLists actually contains, and what the guard used to miss (2026-11-30).
+        self.assertTrue(scan("xc2/release/CMakeLists.txt", '"E:/Tools/dev/vcpkg/installed/x64-windows-static"'))
+        self.assertTrue(scan("xc2/release/CMakeLists.txt", '"E:/XC2/third_party/nxrecomp"'))
+        self.assertTrue(scan("docs/BUILD.md", "C:/Users/alice/AppData/Local/nxrt"))
         self.assertTrue(scan("AGENTS.md", "run sync-to-nas-quiet.cmd"))
         self.assertTrue(scan("tools/shader/PATCHES.md", "see docs/internal/handover/47-foo.md"))
         self.assertEqual(scan("tools/setup/README.md", "install D:\\XC2 --nup D:\\dumps\\xc2.nup"), [])
         self.assertEqual(scan("launcher/src-tauri/src/update.rs", r"C:\Windows\System32"), [])
         self.assertEqual(scan("tools/analysis/vk_entry_map.py", r"C:\VulkanSDK\1.4.363.0"), [])
         self.assertEqual(scan("AGENTS.md", "grep inside docs/internal/handover/ when needed"), [])
+
+    def test_report_resolve_install_root(self):
+        import tempfile
+        from pathlib import Path
+        sys.path.insert(0, str(ROOT / "tools"))
+        import report
+        with tempfile.TemporaryDirectory(prefix="xc2_report_root_") as td:
+            base = Path(td)
+            # #92 phase-2 split layout: <install>/app/tools/report.py -> <install>
+            split_script = base / "install" / "app" / "tools" / "report.py"
+            split_script.parent.mkdir(parents=True)
+            split_script.write_text("", encoding="utf-8")
+            self.assertEqual(Path(report.resolve_install_root(str(split_script))), base / "install")
+            # Legacy flat / repo checkout layout: <install>/tools/report.py -> <install>
+            flat_script = base / "flat" / "tools" / "report.py"
+            flat_script.parent.mkdir(parents=True)
+            flat_script.write_text("", encoding="utf-8")
+            self.assertEqual(Path(report.resolve_install_root(str(flat_script))), base / "flat")
 
 
 if __name__ == "__main__":

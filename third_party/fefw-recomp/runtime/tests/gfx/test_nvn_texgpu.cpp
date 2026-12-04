@@ -1385,6 +1385,9 @@ NXTEST(attachment_scale_xc2_targets) {
     CHECK(near_f(gpu::compute_attachment_scale(1280, 720, T2D, 0, false, 1, 1, 1.0f, 1.0f, 1920, 0, true, 1080), 1.0f));
     // 4K Ultra Performance: scene=1.0, out=2.0 -> 960x540 stays <= scene (1.0x)
     CHECK(near_f(gpu::compute_attachment_scale(960, 540, T2D, 0, false, 1, 1, 1.0f, 2.0f, 1920, 0, true, 2160), 1.0f));
+    // Power-of-two LUT targets (both square 256x256 and rectangular 512x256 toon ramps, issue #115) stay at 1x.
+    CHECK(near_f(gpu::compute_attachment_scale(256, 256, T2D, 0, false, 1, 1, o1440, o1440, 1920, 0, true, 1440), 1.0f));
+    CHECK(near_f(gpu::compute_attachment_scale(512, 256, T2D, 0, false, 1, 1, o1440, o1440, 1920, 0, true, 1440), 1.0f));
 }
 
 NXTEST(scale_viewport_info_for_overlay) {

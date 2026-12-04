@@ -19,12 +19,15 @@ param(
     [string]$Log = '',
     [int]$Retries = 2,
     [int]$RetryDelay = 2,
-    [hashtable]$Env = @{}
+    [object]$Env = @{}
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)   # tools\run -> the checkout
 if (-not $ProfileFile) { $ProfileFile = Join-Path $repo ("config\\profiles\\" + $Profile + ".ini") }
 if (-not (Test-Path -LiteralPath $ProfileFile)) { throw "no profile at $ProfileFile" }
+# The name actually applied: -ProfileFile wins over -Profile, and a run that passes a file must not be recorded under the
+# default name (a benchmark profile used to show up as "dev" in the banner and in work\logs\launch-attempts.tsv).
+$profileName = [System.IO.Path]::GetFileNameWithoutExtension($ProfileFile)
 
 # A small ini reader: [section], key = value, # and ; comments. Paths resolve against the checkout.
 $cfg = @{}
@@ -59,7 +62,7 @@ $logs = Resolve-Under (Get-Cfg 'run/logs')
 $gf = if ($Headless) { 'headless' } else { Get-Cfg 'run/gfx' 'window' }
 $fps = if ($Fps -gt 0) { $Fps } else { [int](Get-Cfg 'run/fps' '60') }
 $hz = [int](Get-Cfg 'run/hz' '60')
-if (-not (Test-Path -LiteralPath $exe)) { throw "no exe at $exe (build it first: tools\\build\\build-boot.ps1)" }
+if (-not (Test-Path -LiteralPath $exe)) { throw "no exe at $exe (build it first: tools\build\build-release.ps1; the monolithic diagnostic exe is tools\build\build-boot.ps1)" }
 if (-not (Test-Path -LiteralPath $cwd)) { throw "no working directory at $cwd" }
 foreach ($d in $logs, $missing, $save) { if ($d) { New-Item -ItemType Directory -Force -Path $d | Out-Null } }
 
@@ -80,7 +83,23 @@ try {
 foreach ($k in $cfg.Keys) {
     if ($k.StartsWith('env/')) { Set-Item -Path ('env:' + $k.Substring(4)) -Value $cfg[$k] }
 }
-foreach ($k in $Env.Keys) { Set-Item -Path ('env:' + $k) -Value $Env[$k] }
+# -Env is a hashtable when the script is called with & (or dot-sourced), but `pwsh -File` passes every argument as a string, which used
+# to fail with "cannot convert String to Hashtable". Accept "KEY=VALUE;KEY2=VALUE2" too, so both spellings work.
+$envPairs = @{}
+if ($Env -is [System.Collections.IDictionary]) {
+    foreach ($k in $Env.Keys) { $envPairs[[string]$k] = [string]$Env[$k] }
+} elseif ($Env -is [string]) {
+    foreach ($pair in ($Env -split '[;,]')) {
+        $t = $pair.Trim()
+        if (-not $t) { continue }
+        $eq = $t.IndexOf('=')
+        if ($eq -lt 1) { throw "-Env expects KEY=VALUE, KEY2=VALUE2 (or a hashtable), got '$t'" }
+        $envPairs[$t.Substring(0, $eq).Trim()] = $t.Substring($eq + 1).Trim()
+    }
+} elseif ($null -ne $Env) {
+    throw "-Env expects a hashtable or 'KEY=VALUE;KEY2=VALUE2', got $($Env.GetType().Name)"
+}
+foreach ($k in $envPairs.Keys) { Set-Item -Path ('env:' + $k) -Value $envPairs[$k] }
 $env:NXRT_XC2_FPS = "$fps"
 $env:NXRT_NVN_PRESENT_INTERVAL_HZ = "$hz"
 $env:NXRT_FS_ROMFS = $romfs
@@ -122,7 +141,7 @@ if (-not $exefs -or -not (Test-Path -LiteralPath $exefs)) { throw "no exefs at $
 if (-not (Test-Path -LiteralPath $romfs)) { throw "no romfs at $romfs" }
 
 & pwsh -NoProfile -File (Join-Path $repo 'tools\\run\\build-stamp.ps1') -Exe $exe
-Write-Host ("profile {0}: {1} at {2} fps" -f $Profile, $exe, $fps)
+Write-Host ("profile {0}: {1} at {2} fps" -f $profileName, $exe, $fps)
 # A launch sometimes dies before the first frame, in the address allocator's second 60 GiB pass: MapPhysicalMemory
 # answers 0xD401 ("range holds other memory") and svcBreak ends the process (HANDOVER 171). It is a collision between
 # the two setup passes, not a broken build: the same exe starts on the next attempt. Retrying here is what the operator
@@ -142,7 +161,7 @@ function Add-LaunchRecord([int]$n, $run, [bool]$collision, [string]$logFile) {
     if (-not (Test-Path -LiteralPath $file)) {
         Set-Content -LiteralPath $file -Value (@('stamp', 'profile', 'exe', 'attempt', 'exit', 'vamm_d401', 'log') -join [char]9) -Encoding ascii
     }
-    $row = @((Get-Date -Format 'yyyy-MM-ddTHH:mm:ss'), $Profile, (Split-Path -Leaf $exe), $n, $run.ExitCode,
+    $row = @((Get-Date -Format 'yyyy-MM-ddTHH:mm:ss'), $profileName, (Split-Path -Leaf $exe), $n, $run.ExitCode,
              $(if ($collision) { 1 } else { 0 }), (Split-Path -Leaf $logFile))
     Add-Content -LiteralPath $file -Value ($row -join [char]9) -Encoding ascii
 }

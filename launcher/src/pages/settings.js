@@ -1,4 +1,4 @@
-import { api, esc, icon, refreshIcons, toast, errText } from '../util.js';
+import { api, esc, icon, refreshIcons, toast, errText, VOICE_LANG_NAMES } from '../util.js';
 import { t, getLang, listLangs, setLang } from '../i18n.js';
 import { fileDetail } from '../rusttext.js';
 
@@ -13,16 +13,50 @@ import { fileDetail } from '../rusttext.js';
 // The WebKitGTK launcher on Linux (the Windows one is WebView2)
 const IS_LINUX = /Linux/.test(navigator.userAgent) && !/Android/.test(navigator.userAgent);
 
+// Stems of the subtitle packs actually present in <game>/voice_subtitles/, filled in by render(). The
+// runtime uses voice_lang verbatim as <stem>.json, so the selector has to offer whatever is installed:
+// a player who drops in fr.json or a community ar.json should be able to pick it here instead of
+// editing nxrt.ini by hand.
+let installedVoiceLangs = [];
+
+function voiceLangOptions() {
+  const base = [
+    ['zh_hans', 'settings.voiceLang.zhHans'],
+    ['zh_hant', 'settings.voiceLang.zhHant'],
+    ['en', 'settings.voiceLang.en'],
+    ['ja', 'settings.voiceLang.ja'],
+  ];
+  const seen = new Set(base.map(([v]) => v));
+  const extra = [];
+  for (const stem of installedVoiceLangs) {
+    const code = String(stem).trim().toLowerCase();
+    if (!code || seen.has(code)) continue;
+    seen.add(code);
+    extra.push([code, VOICE_LANG_NAMES[code] || code]);
+  }
+  return [...base, ...extra];
+}
+
 const SECTIONS = [
   {
     title: 'settings.sec.picture', icon: 'monitor', file: 'game',
     fields: [
-      // [am] resolution is "WxH"; empty means the console's own default for the operation mode (1920x1080 docked,
-      // 1280x720 handheld). Baseline installs default to explicit 1920x1080 docked.
+      // [am] resolution is "WxH"; empty lets the runtime match the active display/window size and aspect (16:9, 16:10, 21:9, 32:9).
+      // Baseline installs default to explicit 1920x1080 docked.
       { id: 'resolution', type: 'select', label: 'settings.resolution.label', sec: 'am', key: 'resolution', def: '1920x1080',
-        options: [['', 'settings.resolution.auto'], ['1280x720', '720p'], ['1920x1080', '1080p'],
-          ['2560x1440', '1440p'], ['3840x2160', '2160p (4K)']],
+        options: [['', 'settings.resolution.auto'], ['1280x720', '720p (16:9)'], ['1920x1080', '1080p (16:9)'],
+          ['2560x1440', '1440p (16:9)'], ['3840x2160', '2160p (4K 16:9)'],
+          ['1920x1200', '1920 x 1200 (16:10)'], ['2560x1600', '2560 x 1600 (16:10)'],
+          ['2560x1080', '2560 x 1080 (21:9)'], ['3440x1440', '3440 x 1440 (21:9)'],
+          ['3840x1600', '3840 x 1600 (24:10)'], ['5120x1440', 'settings.output.uw5120']],
         hint: 'settings.resolution.hint' },
+      { id: 'ultrawide', type: 'select', label: 'settings.ultrawide.label', sec: 'xc2', key: 'ultrawide', def: 'auto',
+        options: [['auto', 'settings.ultrawide.auto'], ['off', 'settings.ultrawide.off']],
+        normalize: (v) => {
+          const s = String(v).trim().toLowerCase();
+          return (s === 'off' || s === '0' || s === 'false') ? 'off' : 'auto';
+        },
+        hint: 'settings.ultrawide.hint' },
       { id: 'operation_mode', type: 'select', label: 'settings.opMode.label', sec: 'am', key: 'operation_mode', def: 'docked',
         options: [['docked', 'settings.opMode.docked'], ['handheld', 'settings.opMode.handheld']],
         hint: 'settings.opMode.hint' },
@@ -116,19 +150,32 @@ const SECTIONS = [
   {
     title: 'settings.sec.enhancements', icon: 'sparkles', file: 'game',
     fields: [
+      { id: 'nav_overlay', type: 'toggle', label: 'settings.navOverlay.label', sec: 'xc2', key: 'nav_overlay', def: '1',
+        hint: 'settings.navOverlay.hint' },
+      { id: 'nav_color', type: 'select', label: 'settings.navColor.label', sec: 'xc2', key: 'nav_color', def: 'aegis',
+        options: [['aegis', 'settings.navColor.aegis'], ['crimson', 'settings.navColor.crimson'], ['auto', 'settings.navColor.auto'], ['cyan', 'settings.navColor.cyan']],
+        normalize: (v) => {
+          const s = String(v).trim().toLowerCase();
+          if (s === 'crimson' || s === 'auto' || s === 'cyan') return s;
+          return 'aegis';
+        },
+        hint: 'settings.navColor.hint' },
       { id: 'voice_subtitles', type: 'toggle', label: 'settings.voiceSubtitles.label', sec: 'xc2', key: 'voice_subtitles', def: '1',
         hint: 'settings.voiceSubtitles.hint' },
       { id: 'voice_density', type: 'select', label: 'settings.voiceDensity.label', sec: 'xc2', key: 'voice_density', def: 'full',
         options: [['full', 'settings.voiceDensity.full'], ['balanced', 'settings.voiceDensity.balanced'], ['minimal', 'settings.voiceDensity.minimal']],
         hint: 'settings.voiceDensity.hint' },
       { id: 'voice_lang', type: 'select', label: 'settings.voiceLang.label', sec: 'xc2', key: 'voice_lang', def: 'zh_hans',
-        options: [['zh_hans', 'settings.voiceLang.zhHans'], ['zh_hant', 'settings.voiceLang.zhHant'], ['en', 'settings.voiceLang.en'], ['ja', 'settings.voiceLang.ja']],
+        // Built-in labels plus whatever is installed (see voiceLangOptions above).
+        options: voiceLangOptions,
         normalize: (v) => {
           const s = String(v).trim().toLowerCase();
           if (s === 'zh_cn' || s === 'zh-cn' || s === 'zh_hans') return 'zh_hans';
           if (s === 'zh_tw' || s === 'zh-tw' || s === 'zh_hant') return 'zh_hant';
-          if (s === 'en' || s === 'ja') return s;
-          return 'zh_hans';
+          if (s === 'jp') return 'ja';
+          // Any other code is kept as written: rewriting an installed pack's stem back to Chinese on
+          // the next save would silently switch the player's subtitles off.
+          return /^[a-z0-9_-]{1,32}$/.test(s) ? s : 'zh_hans';
         },
         hint: 'settings.voiceLang.hint' },
     ],
@@ -153,7 +200,12 @@ const fwd = (s) => String(s).trim().replace(/\\/g, '/');
 const optName = (label) => (String(label).includes('.') ? t(label) : label);
 
 export async function render(el, ctx) {
-  const [cfg, status] = await Promise.all([api('get_config'), api('game_status')]);
+  const [cfg, status, voiceStatus] = await Promise.all([
+    api('get_config'),
+    api('game_status'),
+    api('voice_subtitles_status').catch(() => null),
+  ]);
+  installedVoiceLangs = voiceStatus && Array.isArray(voiceStatus.packs) ? voiceStatus.packs : [];
   const data = await api('read_settings').catch(() => ({ game_dir: '', game: {}, controls: {}, controls_exists: false }));
   const files = { game: data.game, controls: data.controls, config: { repo_dir: cfg.repo_dir, game_dir: cfg.game_dir, jobs: String(cfg.jobs || 0), minimize_on_play: cfg.minimize_on_play ? '1' : '0', runner: cfg.runner || '' } };
   const exists = { game: true, controls: data.controls_exists, config: true };
@@ -209,7 +261,8 @@ export async function render(el, ctx) {
   const dis = (f) => (exists[f.file] ? '' : 'disabled');
   const CONTROL = {
     select: (f, x) => {
-      const opts = f.options.some(([v]) => String(v) === String(x)) ? f.options : [...f.options, [x, x]];
+      const base = typeof f.options === 'function' ? f.options() : f.options;
+      const opts = base.some(([v]) => String(v) === String(x)) ? base : [...base, [x, x]];
       return `<select data-f="${f.id}" ${dis(f)}>${opts.map(([v, l]) => `<option value="${esc(v)}" ${String(v) === String(x) ? 'selected' : ''}>${esc(optName(l))}</option>`).join('')}</select>`;
     },
     toggle: (f, x) => `<label class="switch"><input type="checkbox" data-f="${f.id}" ${x ? 'checked' : ''} ${dis(f)}>${esc(t(x ? f.onLabel || 'common.on' : f.offLabel || 'common.off'))}</label>`,

@@ -33,6 +33,7 @@ $env:XC2_ENV = '<path to your env script>.ps1'     # optional, if the tools are 
 | `unicorn` | the upstream differential oracle (optional) |
 | `zstandard` | `tools/analysis/nup_extract.py` (zstd records in a `.nup`) |
 | `pyelftools` | only the upstream survey tools (optional) |
+| `torch` + `transformers` + `av` | only the optional voice tools in `tools/voice/` (see below) |
 
 `tools\setup\check-env.ps1` installs `lz4`/`capstone`/`unicorn` for you if it can find them locally.
 `ModuleNotFoundError: No module named 'lz4'` (from `nso_info`) or `'capstone'` (from `jumptables`) means the
@@ -41,16 +42,35 @@ environment is incomplete.
 The project's own tools do **not** need them: `nso_seg.py` carries a pure-Python LZ4 block decoder and
 `symat.py` reads the NSO header directly.
 
+### Optional: the voice tools
+
+`tools/voice/` is a self-contained toolkit for building pure-JSON subtitle packs from your own local copy of
+the game audio. Nothing in the runtime depends on it, and the repository ships no transcripts, audio or packs.
+See `docs/VOICE-SUBTITLES.md` for the pack format.
+
+The transcription scripts need a PyTorch environment with a GPU backend and a speech-recognition model that
+you supply yourself; they are not part of the default setup:
+
+| what | how |
+|---|---|
+| `transcribe_voices_rocm.py` / `transcribe_voices_qwen3.py` | any CUDA or ROCm PyTorch environment with `transformers` and `av` |
+| `--model` | a local directory (or Hub id) holding a compatible ASR model, e.g. `<path-to-your-asr-model>` |
+| `--romfs` | the same 3.0.1 romfs as the runtime; the audio is read in place, never copied |
+
+If `torch` is missing you get `ModuleNotFoundError: No module named 'torch'`; that only affects these
+optional tools, so the build and the runtime keep working.
+
 ## 3. Build and run
 
 | what | command | measured |
 |---|---|---|
 | the runtime | `cmake --build third_party/fefw-recomp/build/runtime-gfx --target nxrt nxrt_gfx` | a few seconds for one file |
-| lift + compile | `tools\build\build.ps1 -Exefs xc2\game\xc2ns301 -Run:$false -Modules 'main,sdk,subsdk0,subsdk1,subsdk2,subsdk3,rtld' -LiftDir xc2\build\301\lift -ObjDir xc2\build\301\obj -LibDir xc2\build\301\lib` | lift 13 s + compile 4 s for `main`; longer for the rest |
-| link | `tools\build\build-boot.ps1 -Exefs xc2\game\xc2ns301 -OutDir xc2\build\301\boot -LibDir xc2\build\301\lib -MainLib xc2\build\301\lib\main.lib -Defines XC2_MODULES_7` | ~50 s, 144.5 MB |
+| lift | `tools\build\build.ps1 -Exefs xc2\game\xc2ns301 -Run:$false -LiftOnly -Modules 'main,sdk,subsdk0,subsdk1,subsdk2,subsdk3,rtld' -LiftDir xc2\build\301\lift -ObjDir xc2\build\301\obj -LibDir xc2\build\301\lib` | lift 13 s for `main`; longer for the rest |
+| link | `tools\build\build-release.ps1` | `xc2_rt.dll` ~25 s, exe ~1 min, 135 MB |
 | play | `tools\run\play-301.cmd -60` | cold start 2–3 s to the title applet |
 
-The stub link at the end of `build.ps1` always fails; that is by design and does not affect `build-boot.ps1`.
+The install path links the release split, so a checkout and a package run the same program. `build-boot.ps1` (the
+monolithic exe) is still there for `build-census.ps1` and for a linker map that covers lifted code.
 
 ## 4. Data layout (read-only, never committed)
 
@@ -60,7 +80,7 @@ The stub link at the end of `build.ps1` always fails; that is by design and does
 | `<your romfs 3.0.1>\` | `bf2.ard`, `bf2.arh`, `stream\` — `NXRT_FS_ROMFS` at run time | 25.6 GB |
 | `<your dlc>\` | optional add-on content — `NXRT_AOC_DIR` | — |
 | `xc2\build\boot\shader_cache\` | the translated shaders (`spirv\<hash>.spv`) | — |
-| `%APPDATA%\Xenoblade2NS2RecompPC\save\` | save data | 1.1 MB |
+| `<install>\save\` (or `%APPDATA%\MPRRecomp\save` when `[fs] save_dir` is unset) | save data | 1.1 MB |
 | `work\` | scratch: dumps, logs, analysis output | git-ignored |
 
 ## 5. Tools
@@ -110,7 +130,7 @@ If a line there says a feature is 0 that you expect to be 1, that is the first t
 1. `xc2\build\*.txt` must stay **pure ASCII** (the lifter reads those tables as ANSI).
 2. After editing `sites-<module>.txt`, delete `xc2\build\lift\<module>\.base`, or the lift is not redone
    (freshness is judged by the ExeFS mtime only).
-3. The `link failed` at the end of `build.ps1` is expected; the real link is `build-boot.ps1`.
+3. `build.ps1 -LiftOnly` stops after the lift; the link is `build-release.ps1`.
 4. Wait about 25 s after the game exits before starting it again; a fast relaunch hits
    `MapViewOfFileEx error 487` and the game asserts.
 5. The game is single-instance: linking while it runs fails with `permission denied`.

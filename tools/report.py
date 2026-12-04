@@ -24,7 +24,21 @@ import sys
 import time
 import zipfile
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # <install>\tools\report.py -> <install>
+def resolve_install_root(script_path):
+    """Resolve the install/repo root from report.py's location.
+
+    Supports both the #92 phase-2 split package layout (<install>\\app\\tools\\report.py -> <install>)
+    and the legacy flat / repo checkout layout (<install>\\tools\\report.py -> <install>).
+    """
+    parent = os.path.dirname(os.path.dirname(os.path.abspath(script_path)))
+    if os.path.basename(parent).lower() == "app" and not os.path.isfile(os.path.join(parent, "xc2_boot.exe")):
+        outer = os.path.dirname(parent)
+        if os.path.isdir(outer):
+            return outer
+    return parent
+
+
+ROOT = resolve_install_root(__file__)
 
 VUID_RE = re.compile(r"(VUID-[A-Za-z0-9_-]+|Undefined-Value-[A-Za-z]+)")
 
@@ -162,8 +176,16 @@ def collect_flags(lines):
         except Exception:
             pass
     # 2. Runtime vs link/prefill stamp check (catches mixed builds after upgrade)
-    rt_dll = os.path.join(ROOT, "runtime", "xc2_rt.dll")
-    if os.path.isfile(rt_dll):
+    rt_dll = ""
+    for cand in (
+        os.path.join(ROOT, "xc2_rt.dll"),
+        os.path.join(ROOT, "app", "runtime", "xc2_rt.dll"),
+        os.path.join(ROOT, "runtime", "xc2_rt.dll"),
+    ):
+        if os.path.isfile(cand):
+            rt_dll = cand
+            break
+    if rt_dll:
         try:
             st = os.stat(rt_dll)
             cur = {"size": st.st_size, "mtime": int(st.st_mtime)}
@@ -172,7 +194,7 @@ def collect_flags(lines):
                 if os.path.isfile(sp):
                     got = json.loads(open(sp, encoding="utf-8").read())
                     if got.get("size") != cur["size"] or got.get("mtime") != cur["mtime"]:
-                        flags.append("FLAG: %s mismatch vs runtime/xc2_rt.dll (mixed build?)" % label)
+                        flags.append("FLAG: %s mismatch vs xc2_rt.dll (mixed build?)" % label)
         except Exception:
             pass
     # 3. Mods / ExeFS patches present

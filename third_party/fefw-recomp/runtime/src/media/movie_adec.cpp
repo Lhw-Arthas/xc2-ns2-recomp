@@ -163,6 +163,7 @@ void signal_output_ready(AudioDecoder& d) {
     kernel::signal_system_event(reinterpret_cast<uint64_t>(d.out_ev));
 }
 
+
 void adec_ctor(::Ctx* c) {
     if (A(0)) { wr64(A(0), 0); wr64(A(0) + 8, 0); }
 }
@@ -714,6 +715,31 @@ const Import kImports[] = {
 
 }  // namespace
 
+// Test seams (runtime/tests/test_media_vcodec.cpp, handover 80 §368). A burst delivery lands several frames in `ready` while the
+// AutoClear event can only hold one pending signal, so the client's next AcquireAudioFrame has to re-signal or the trailing frame -
+// the one that carries the end flag when the audio track ends before the picture - is never picked up.
+void adec_test_seed_ready(uint64_t guest_decoder, int frames) {
+    AudioDecoder* d = adec_of(guest_decoder);
+    if (!d) return;
+    std::lock_guard<std::mutex> lk(d->mu);
+    for (int i = 0; i < frames && !d->free_.empty(); ++i) {
+        d->ready.push_back(d->free_.front());
+        d->free_.erase(d->free_.begin());
+    }
+    signal_output_ready(*d);
+}
+
+bool adec_test_take_output_signal(uint64_t guest_decoder) {
+    AudioDecoder* d = adec_of(guest_decoder);
+    if (!d) return false;
+    std::lock_guard<std::mutex> lk(d->mu);
+    // +0x10 is the byte nn::os::SignalSystemEvent sets and an AutoClear wait clears (kernel_sync.cpp, signal_system_event).
+    uint8_t& word = d->out_ev[0x10];
+    const bool was = word != 0;
+    word = 0;
+    return was;
+}
+
 bool install_audio_decoder_hle() {
     static std::once_flag once;
     static bool ok = false;
@@ -731,6 +757,18 @@ bool install_audio_decoder_hle() {
         }
         ok = true;
         NXLOG_I(kTag, "movie::AudioDecoder on the host: %zu imports routed", sizeof kImports / sizeof kImports[0]);
+#if NXRT_HAVE_VORBIS
+        NXLOG_I(kTag, "libvorbis is compiled in: the film's audio track decodes and reports its own end");
+#else
+        // Not a "the film has no sound" problem, which is how this used to read. Without libvorbis nothing is ever decoded
+        // into d->sound, so the track never advances and never reaches its end; the player's finish condition covers every
+        // track, so it waits for an end that cannot come and the scene forces the hand-back about 35 s later. Measured
+        // 2026-11-30: the second cutscene of the Golden Country DLC froze for 34.8 s on a runtime built without libvorbis,
+        // and the same source built with it played. Say so at startup, so one log line answers what took a night to find.
+        NXLOG_W(kTag, "built without libvorbis (NXRT_HAVE_VORBIS=0): the film's audio track never advances, so the "
+                      "player never sees every track end and forces its hand-back after ~35 s - the second cutscene of a "
+                      "pair looks frozen. Install libvorbis (VCPKG_ROOT) and rebuild.");
+#endif
     });
     return ok;
 }

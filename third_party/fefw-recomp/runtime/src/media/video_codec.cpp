@@ -120,7 +120,12 @@ constexpr size_t kBacklog = 1;   // decoded pictures waiting for a buffer before
 bool g_log = false;
 int g_threads = 4;
 thread_local bool t_on_worker = false;   // the decode worker: the only thread allowed to take a hardware decoder
-bool g_hwdec = true;   // [media] hwdec: NVDEC for VP8/VP9/AV1 when the GPU is an NVIDIA one (video_nvdec.cpp)
+bool g_hwdec = true;   // [media] hwdec: hardware decoding through FFmpeg's hwaccel (video_ffmpeg.cpp)
+// [media] hwdec_nvdec (off by default): our own nvcuvid backend (video_nvdec.cpp). The driver's parser rejects one temporal
+// unit per packet - the first packet died inside nvcuvid.dll+0x2fcc7 on an RTX 4060 (handover 63 §232) - and a crash in there
+// kills the process, so it must never be what a player falls into after FFmpeg's hwaccel declines. Kept behind a switch for
+// whoever works out the framing the driver wants.
+bool g_nvdec = false;
 std::atomic<bool> g_enabled{false};
 std::atomic<uint64_t> s_created{0}, s_destroyed{0}, s_packets{0}, s_decoded{0}, s_delivered{0}, s_read{0}, s_errors{0};
 std::mutex g_err_mu;
@@ -770,7 +775,16 @@ void decode_into(Decoder& d, const uint8_t* data, size_t size, int64_t pts, std:
             d.ff = nullptr;
         }
     }
-    if (g_hwdec && t_on_worker && data && size) {
+    // NVDEC is off by default (handover 63 §232): the driver's parser rejects one-temporal-unit packets and a crash there
+    // kills the process, so it must never be the fallback a player lands in. Say so once, at the point it would have run.
+    if (g_hwdec && !g_nvdec && t_on_worker && data && size) {
+        static bool told_nvdec_off = false;
+        if (!told_nvdec_off) {
+            told_nvdec_off = true;
+            NXLOG_I("vcodec", "decoder %u: no FFmpeg hardware decoder here; NVDEC is off ([media] hwdec_nvdec, handover 63 §232), so the CPU decodes", d.id);
+        }
+    }
+    if (g_hwdec && g_nvdec && t_on_worker && data && size) {
         if (!d.nv && !d.nv_tried) {
             d.nv_tried = true;
             std::string why;
@@ -1553,13 +1567,11 @@ void release_output(::Ctx* c) {   // (dec, index, pre-fence)
     if (auto d = dec_of(A(0))) {
         size_t n_pend = 0, n_fifo = 0;
         uint64_t gen = 0;
-        bool had_eos = false;   // the client is giving back the end-of-stream output without acting on it
         {
             std::lock_guard<std::mutex> lk(d->mu);
             const uint32_t i = static_cast<uint32_t>(A(1));
             if (i < d->slot.size() && d->slot[i].reg) {
                 Decoder::Slot& s = d->slot[i];
-                had_eos = s.eos;
                 s.gen++;                 // the next picture written here signals this generation
                 s.filled = false;
                 if (d->pend.size() < 32) d->pend.push_back(i);
@@ -1577,25 +1589,6 @@ void release_output(::Ctx* c) {   // (dec, index, pre-fence)
             if (k < 32)
                 NXLOG_I("vcodec", "release #%u: decoder %u index %u gen %llu -> pend %zu fifo %zu", k, d->id,
                         static_cast<uint32_t>(A(1)), static_cast<unsigned long long>(gen), n_pend, n_fifo);
-        }
-        // If this is the end-of-stream output coming back, the client did not treat it as the end: say so with its caller, and
-        // write down where the player's threads are. Without the stack this reads as "the film ended and the player ignored
-        // it", which says nothing about what the player is waiting for (measured on a 4060 Laptop, 2026-11-22: the second
-        // film's end was delivered and released, then the player sent message 1 nine times and stopped).
-        if (had_eos) {
-            static std::atomic<uint32_t> n_unhandled{0};
-            NXLOG_W("vcodec", "decoder %u: the client released the end-of-stream buffer %u without acting on it, lr 0x%llx", d->id,
-                    static_cast<uint32_t>(A(1)), (unsigned long long)c->x[30]);
-            if (n_unhandled.fetch_add(1, std::memory_order_relaxed) < 4) {
-                media_dump_state("eos-unhandled");
-                const std::string dump = nxrt::diag_thread_dump();
-                std::ofstream f("eos_unhandled.txt", std::ios::binary | std::ios::trunc);
-                if (f) {
-                    f << "end of stream released unhandled by decoder " << d->id << ", lr 0x" << std::hex
-                      << static_cast<unsigned long long>(c->x[30]) << std::dec << "\n" << dump;
-                }
-                NXLOG_W("vcodec", "eos_unhandled.txt written (%zu bytes)", dump.size());
-            }
         }
     }
     RET(0);
@@ -1945,6 +1938,7 @@ bool install_video_codec_hle() {
     const int64_t def_threads = std::min<int64_t>(8, std::max<int64_t>(4, static_cast<int64_t>(std::thread::hardware_concurrency()) / 2));
     g_threads = static_cast<int>(std::clamp<int64_t>(config_get_int("media", "video_decoder_threads", def_threads), 1, 16));
     g_hwdec = config_get_bool("media", "hwdec", true);
+    g_nvdec = config_get_bool("media", "hwdec_nvdec", false);
     // ffdec_prewarm() is deferred to worker_loop when the first movie decoder is created: running av_hwdevice_ctx_create(VULKAN)
     // on a detached thread at t=0.001s raced the main thread's gfx::Device::create() inside amdvlk64.dll on RX 9070 XT (#42).
         // Diagnostic: the player drops a frame whose timestamp is more than a frame or so behind its own movie clock, and a software 4K
@@ -1976,6 +1970,11 @@ bool install_video_codec_hle() {
         NXLOG_I("vcodec", "nn::codec VP9/VP8 decoders on the host (libvpx %s, %d threads): %zu imports routed", vpx_codec_version_str(), g_threads,
                 sizeof kImports / sizeof kImports[0]);
 #endif
+        // One line that answers "which film decoders does this build actually have". A log has to answer it before anyone
+        // spends an evening testing a build that cannot play cutscenes: on 2026-11-30 a runtime built without libvorbis
+        // froze the second cutscene of a pair for 34.8 s and nothing in the log said why.
+        NXLOG_I("vcodec", "media codecs in this build: av1=%d vp9=%d vorbis=%d", (int)NXRT_HAVE_DAV1D, (int)NXRT_HAVE_LIBVPX,
+                (int)NXRT_HAVE_VORBIS);
         if (config_get_bool("media", "movie_trace", true)) {
             for (const TraceImport& ti : kTraceImports) {
                 hle_register(ti.t->name, ti.fn);
@@ -2006,6 +2005,8 @@ bool install_video_codec_hle() {
     if (!logged && game::info().platform == game::Platform::Switch2) {
         logged = true;
         NXLOG_W("vcodec", "built without libvpx (NXRT_HAVE_LIBVPX): movies are left out");
+        NXLOG_W("vcodec", "media codecs in this build: av1=%d vp9=%d vorbis=%d", (int)NXRT_HAVE_DAV1D, (int)NXRT_HAVE_LIBVPX,
+                (int)NXRT_HAVE_VORBIS);
     }
     return false;
 }

@@ -14,6 +14,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -58,6 +59,9 @@
 #include "xc2ns2/xc2ns2_game.h"
 #include "xc2_modules.h"
 #include "xc2_nav_overlay.h"
+#include "xc2_party_overlay.h"
+#include "xc2_party_switch.h"
+#include "xc2_prompts.h"
 #include "voice/xc2_voice_overlay.h"
 
 #include "play_types.h"
@@ -69,7 +73,7 @@
 // is written with, and every one of them can be changed in the F1 page (controls.ini is the file that page edits).
 static const char* const kXc2SettingsText = R"INI(
 [meta]
-defaults_rev = 13
+defaults_rev = 14
 
 [bindings.all]
 # movement: WASD and the arrow keys
@@ -94,8 +98,8 @@ Return = btn_a
 Space = btn_b
 Backspace = btn_b
 Escape = btn_b
-# lock-on (R): right click. SDL numbers the buttons 1 left, 2 middle, 3 right, so Mouse3 is the right one.
-Mouse3 = btn_r
+# lock-on (R): F. It used to be the right mouse button, but that button is the natural cancel in a menu (see [bindings.menu] in the
+# settings file), and one button cannot be both without a menu/field context this game did not have.
 # the face buttons on the number row; Q/R page the arts palette (ZL/ZR)
 1 = btn_y
 2 = btn_a
@@ -103,9 +107,9 @@ Mouse3 = btn_r
 4 = btn_x
 Q = btn_zl
 R = btn_zr
-# the shoulders
-F = btn_l
-G = btn_r
+# the shoulders; F is the lock-on above, so the left shoulder sits on G
+G = btn_l
+F = btn_r
 # menu (Tab), map / minus (V); Esc stays cancel (B), which is what people expect. M carries the left-stick click.
 Tab = btn_plus
 V = btn_minus
@@ -117,6 +121,24 @@ Z = dpad_left
 C = dpad_right
 # stick clicks (the left one sits on M, see above)
 Left Ctrl = btn_rstick
+# on-the-fly party leader switch: [ / ] cycle Driver, ; / ' cycle Blade (field)
+[ = set_a_1
+] = set_a_2
+; = set_a_3
+' = set_a_4
+
+[bindings.menu]
+# Keyboard/mouse only: play mode picks this context from the game's own menu state, and a pad never sees it. One physical key then
+# means two things - A/D select in a menu and move in the field, the right button cancels in a menu and does nothing in the field
+# (lock-on is F) - and the wheel sends both axes, because a vertical list ignores left/right and a horizontal row ignores up/down.
+# Both wheel directions are listed here: a binding of this section replaces the [bindings.all] one for the same input.
+WheelUp = dpad_up
+WheelUp = dpad_left
+WheelDown = dpad_down
+WheelDown = dpad_right
+A = dpad_left
+D = dpad_right
+Mouse3 = btn_b
 
 [mouse]
 # The mouse drives the camera and its buttons are bound above, so it must not also act as a menu pointer: with
@@ -173,6 +195,10 @@ static const nxrt::play::GameDefaultAddition kXc2Additions[] = {
     {7, nxrt::play::Ctx::All, "M", nxrt::play::Act::BtnMinus},
     {8, nxrt::play::Ctx::All, "V", nxrt::play::Act::BtnLStick},
     {7, nxrt::play::Ctx::All, "Left Ctrl", nxrt::play::Act::BtnRStick},
+    {14, nxrt::play::Ctx::All, "[", nxrt::play::Act::SetA1},
+    {14, nxrt::play::Ctx::All, "]", nxrt::play::Act::SetA2},
+    {14, nxrt::play::Ctx::All, ";", nxrt::play::Act::SetA3},
+    {14, nxrt::play::Ctx::All, "'", nxrt::play::Act::SetA4},
 };
 
 // Readable names for the slots the F1 rebind page lists. The settings-file key stays act_info(a).name ("btn_a"); these
@@ -202,6 +228,10 @@ static const nxrt::play::GameActLabel kXc2Labels[] = {
     {nxrt::play::Act::DpadDown, "十字键 下", "按键"},
     {nxrt::play::Act::DpadLeft, "十字键 左", "按键"},
     {nxrt::play::Act::DpadRight, "十字键 右", "按键"},
+    {nxrt::play::Act::SetA1, "上一名御刃者 / Prev Driver", "队伍"},
+    {nxrt::play::Act::SetA2, "下一名御刃者 / Next Driver", "队伍"},
+    {nxrt::play::Act::SetA3, "上一名异刃 / Prev Blade", "队伍"},
+    {nxrt::play::Act::SetA4, "下一名异刃 / Next Blade", "队伍"},
 };
 
 static const nxrt::play::GameVocabulary& xc2_vocabulary() {
@@ -220,16 +250,40 @@ static const nxrt::play::GameDefaultChange kXc2Changes[] = {
     {13, "display", "anisotropy", "0", "16"},
 };
 
+// Title-registered live toggles rendered inside the F1 Gameplay / Extras tab (no XC2-specific UI hardcoded in fefw-recomp).
+static const nxrt::play::GameToggle kXc2Toggles[] = {
+    {
+        "party_sw",
+        "xc2",
+        "party_switch",
+        false,
+        "即时切换队伍领袖",
+        "Party leader switching",
+        "开启：按住 LB + 面按钮（键盘绑定在「控制」页）在大地图与战斗中切换御刃者 / 异刃，并短暂屏蔽被占用的面按钮。"
+        "关闭：完全恢复原版输入，避免与使用 LB+A（South）的金手指（如月球跳）冲突。写入 [xc2] party_switch，实时生效。",
+        "On: hold LB + face buttons (keyboard binds are on the Controls tab) to cycle Drivers / Blades "
+        "in the field and in battle; those face buttons are masked while LB is held. Off: stock input only, "
+        "so cheats that use LB+South (e.g. moonjump) are not intercepted. Writes [xc2] party_switch; applies live.",
+        "即时切队已开启",
+        "Party leader switching on",
+        "即时切队已关闭（原版输入）",
+        "Party leader switching off (stock input)",
+        true,
+    },
+};
+
 static const nxrt::play::GameDefaults& xc2_play_defaults() {
     static const nxrt::play::GameDefaults d = [] {
         nxrt::play::GameDefaults g;
         g.settings_text = kXc2SettingsText;
-        g.defaults_rev = 12;
+        g.defaults_rev = 14;
         g.additions = kXc2Additions;
         g.addition_count = static_cast<unsigned>(sizeof kXc2Additions / sizeof kXc2Additions[0]);
         g.vocabulary = &xc2_vocabulary();
         g.changes = kXc2Changes;
         g.change_count = static_cast<unsigned>(sizeof kXc2Changes / sizeof kXc2Changes[0]);
+        g.toggles = kXc2Toggles;
+        g.toggle_count = static_cast<unsigned>(sizeof kXc2Toggles / sizeof kXc2Toggles[0]);
         return g;
     }();
     return d;
@@ -325,7 +379,11 @@ static ModuleTable module_table() { return ModuleTable{kModules, int(sizeof(kMod
     std::fputc('\n', stderr);
     va_end(ap);
     nxrt::log_flush();
-    std::exit(2);
+    // A start-up failure must not run teardown. By the time die() is reachable the NVN back end is up and the shader
+    // preload has six threads running, and their static destructors abort() inside std::exit - so the process died with
+    // 0xC0000409 instead of 2 and the line above was the only clue (issue #122: setup reported "prefill crashed
+    // (0xC0000409)" and the real reason, "module file not found: <exefs>\\rtld", sat on a stderr the setup discarded).
+    std::_Exit(2);
 }
 
 bool file_exists(const std::string &p) {
@@ -437,12 +495,43 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
     if (off) return;
     int kx = 0, ky = 0, klx = 0, kly = 0;       // keyboard sticks (full deflection)
     uint64_t kb = 0;
+    bool mouse_moved = false;                   // the mouse counts moved this poll (for [prompts] style = auto)
     // Keys belong to the window that has the focus. SDL's own focus flag never changes here (nothing pumps its event
     // queue), so ask Win32 for the foreground window: the same answer without needing an event pump.
     const HWND own = static_cast<HWND>(nxrt::platform::native_hwnd());
     const HWND fg = ::GetForegroundWindow();
     const bool focused = own && fg == own;
     const bool menu_blocked = nxrt::play::overlay_blocks_game();
+    // [xc2] frame_boundary = 1 gives play mode a frame clock (frame_boundary_tick), which is the only one XC2 has: the game
+    // names no frame_update site, so play's own Update hook never runs and stats().frames stays 0. One line two seconds in,
+    // so a scripted run shows the period the mouse camera normalises with - the camera itself needs the focus and does not
+    // run in one (issue #69).
+    {
+        // Two lines: 2 s in (still the boot's shader compiles, so it is the pessimistic number) and 8 s later (steady state,
+        // the one the normalisation converges on). Then silent.
+        static int stage = 0;
+        static uint64_t clock0_ns = 0, clock0_frames = 0;
+        if (stage < 2) {
+            const nxrt::play::FrameClock c = nxrt::play::frame_clock();
+            if (c.ns != 0) {
+                if (clock0_ns == 0) {
+                    clock0_ns = c.ns;
+                    clock0_frames = c.frames;
+                } else {
+                    const uint64_t want = stage == 0 ? 2000000000ull : 8000000000ull;
+                    if (c.ns - clock0_ns > want && c.frames > clock0_frames) {
+                        const double s = static_cast<double>(c.ns - clock0_ns) * 1e-9;
+                        const double ms = s * 1000.0 / static_cast<double>(c.frames - clock0_frames);
+                        NXLOG_I("input", "frame clock: %llu frames in %.2f s = %.2f ms per frame (%.1f fps)",
+                                static_cast<unsigned long long>(c.frames - clock0_frames), s, ms, 1000.0 / ms);
+                        ++stage;
+                        clock0_ns = c.ns;
+                        clock0_frames = c.frames;
+                    }
+                }
+            }
+        }
+    }
     // Mouse camera: capture the pointer (relative mode, raw and unaccelerated counts) while the game has the focus and no
     // page is open, and turn the counts into right-stick deflection for this frame. The game's own camera curve runs on top,
     // which is why this drives the stick instead of a yaw angle. [xc2] mouse_capture = 0 leaves the pointer to the game.
@@ -489,13 +578,60 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
             // instead of handing the game only the last 5 ms of it (which is what made the camera crawl).
             static double acc_x = 0.0, acc_y = 0.0;
             const nxrt::input::MouseDelta d = nxrt::input::mouse_delta_take();
+            if (d.dx != 0.0 || d.dy != 0.0) mouse_moved = true;
             acc_x += d.dx;
             acc_y += d.dy;
             const double full = (std::max)(1.0, static_cast<double>(nxrt::play::live_pad_config().mouse_stick_scale));
-            if (acc_x != 0.0 || acc_y != 0.0) {
-                const double dy = mouse_invert_y ? -acc_y : acc_y;
-                klx += static_cast<int>(std::lround(std::clamp(acc_x / full, -1.0, 1.0) * 32767.0));
-                kly += static_cast<int>(std::lround(std::clamp(-dy / full, -1.0, 1.0) * 32767.0));
+
+            // The game adds "stick * speed" to the camera every frame without a delta time, so a stick fed from a time-based
+            // accumulator turns the view faster the higher the frame rate (issue #69: "above 30 fps the view turns faster").
+            // Normalise the stick to a 60 Hz frame, the rate the default sensitivity was tuned at, so 30, 60 and 120 fps all turn
+            // the same amount for the same mouse movement. The period comes from play mode's frame clock - frame_boundary_tick,
+            // one tick per presented frame, the only frame counter XC2 has (stats().frames counts Update hook calls and never
+            // moves here) - smoothed, and falls back to 1.0 while it is unknown.
+            static uint64_t last_frame = ~0ull;
+            static uint64_t last_frame_ns = 0;
+            static double frame_s = 1.0 / 60.0;
+            const nxrt::play::FrameClock clock = nxrt::play::frame_clock();
+            const uint64_t frame = clock.frames;
+            const uint64_t now = clock.ns != 0 ? clock.ns : nxrt::FrameLimiter::now_ns();
+            if (frame != last_frame) {
+                if (last_frame != ~0ull && last_frame_ns != 0 && now > last_frame_ns) {
+                    const double measured = static_cast<double>(now - last_frame_ns) * 1e-9;
+                    // Ignore stalls (loading, a shader compile) and impossible values: they are not the frame rate.
+                    if (measured > 0.002 && measured < 0.2) frame_s = frame_s * 0.8 + measured * 0.2;
+                }
+                last_frame = frame;
+                last_frame_ns = now;
+            }
+            // The bounds are a guard against a nonsense measurement, not a design choice, so they sit at the edges of what a
+            // playable frame rate is: 0.25..3.0 covers 20..240 fps, and 20 is where a scene that slow has other problems. The
+            // ceiling was 2.0 (= exactly 30 fps) until an in-game 30 fps run settled at 35.5 ms and saturated it.
+            const double frame_scale = std::clamp(frame_s * 60.0, 0.25, 3.0);
+
+            // Counts past full deflection used to be clamped away, which is what "a fast flick stops early" is: keep the excess and
+            // hand it out over the next few frames instead (at most two, so a flick never feels like it keeps sliding).
+            static double carry_x = 0.0, carry_y = 0.0;
+            const double dy = mouse_invert_y ? -acc_y : acc_y;
+            const double want_x = acc_x * frame_scale / full + carry_x;
+            const double want_y = -dy * frame_scale / full + carry_y;
+            const double out_x = std::clamp(want_x, -1.0, 1.0);
+            const double out_y = std::clamp(want_y, -1.0, 1.0);
+            carry_x = std::clamp(want_x - out_x, -2.0, 2.0);
+            carry_y = std::clamp(want_y - out_y, -2.0, 2.0);
+            if (out_x != 0.0 || out_y != 0.0) {
+                klx += static_cast<int>(std::lround(out_x * 32767.0));
+                kly += static_cast<int>(std::lround(out_y * 32767.0));
+            }
+            // XC2_MOUSE_DEBUG=1: twice a second, what the camera actually got. The instrument for the 30/60/120 fps A/B.
+            static const bool mouse_dbg = std::getenv("XC2_MOUSE_DEBUG") != nullptr;
+            if (mouse_dbg) {
+                static uint64_t said_ns = 0;
+                if (now - said_ns > 500000000ull) {
+                    said_ns = now;
+                    NXLOG_I("input", "mouse: frame %.2f ms scale %.2f counts %.1f,%.1f stick %.2f,%.2f carry %.2f,%.2f",
+                            frame_s * 1000.0, frame_scale, acc_x, acc_y, out_x, out_y, carry_x, carry_y);
+                }
             }
             acc_x *= 0.55;      // ~10 ms of memory: a frame's worth at 60 fps, and no leftover after a stop
             acc_y *= 0.55;
@@ -523,7 +659,10 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
         }
         f12_was_down = f12;
         const bool f3 = down(VK_F3) || tapped(VK_F3);
-        if (f3 && !f3_was_down) xc2::nav::toggle();
+        if (f3 && !f3_was_down) {
+            if (down(VK_SHIFT)) xc2::nav::cycle_color();
+            else                xc2::nav::toggle();
+        }
         f3_was_down = f3;
         static bool f4_was_down = false;
         const bool f4 = down(VK_F4) || tapped(VK_F4);
@@ -550,6 +689,31 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
             const bool f8 = down(VK_F8) || tapped(VK_F8);
             if (f8 && !f8_was_down) xc2::voice::toggle_mock_combat_mode();
             f8_was_down = f8;
+        }
+        // Rebindable keyboard party-leader cycling (F1 menu: SetA1..SetA4, defaults [ ] ; ').
+        // Gated by [xc2] party_switch (F1 > Gameplay toggle) so moonjump-style LB+South cheats are not stolen.
+        {
+            xc2::party::sync_enabled();
+            static bool party_act_init = false;
+            static uint64_t party_act_prev[4] = {};
+            static constexpr nxrt::play::Act kPartyActs[4] = {
+                nxrt::play::Act::SetA1, nxrt::play::Act::SetA2,
+                nxrt::play::Act::SetA3, nxrt::play::Act::SetA4,
+            };
+            static constexpr xc2::party::CycleMode kPartyModes[4] = {
+                xc2::party::CycleMode::PrevDriver, xc2::party::CycleMode::NextDriver,
+                xc2::party::CycleMode::PrevBlade,  xc2::party::CycleMode::NextBlade,
+            };
+            const bool party_on = xc2::party::enabled();
+            for (int i = 0; i < 4; ++i) {
+                const uint64_t cur = nxrt::play::act_activations(static_cast<int>(kPartyActs[i]));
+                if (party_on && party_act_init && !menu_blocked && cur != party_act_prev[i]) {
+                    xc2::party::request_cycle(kPartyModes[i]);
+                    NXLOG_I("party", "keyboard binding: cycle mode %d requested", static_cast<int>(kPartyModes[i]));
+                }
+                party_act_prev[i] = cur;
+            }
+            party_act_init = true;
         }
         if (shot_raw) {
             if (f12_left > 0 && shot_raw_have) {
@@ -625,6 +789,7 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
     const nxrt::play::LivePadConfig pcfg = nxrt::play::live_pad_config();
     int px = 0, py = 0, prx = 0, pry = 0;
     uint64_t pb = 0;
+    uint8_t phys_face = 0;   // physical face positions: bit0=south(Xbox A/Sw B), bit1=east(Xbox B/Sw A), bit2=west(Xbox X/Sw Y), bit3=north(Xbox Y/Sw X)
     uint32_t raw_buttons = 0;   // the SDL button mask as the pads report it (XC2_PAD_DEBUG)
     uint32_t raw_unmapped = 0;  // the device's own mask, before SDL's gamepad mapping
     if (nxrt::input::gamepad_count()) {
@@ -638,9 +803,18 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
         // (and similar software) installs an "XBOX Synthetic Gamepad" that enumerates BEFORE the real pad and answers
         // every poll with zeros - taking list[0] then reads as "the controller is dead" while it is perfectly fine
         // (HANDOVER 40.43). Merging also survives SDL handing a re-attached pad a new instance id.
+        static int last_active_kind = -1;
+        static bool prev_south = false, prev_east = false;
+        static bool south_swap_latch = false, east_swap_latch = false;
+        bool any_south = false, any_east = false;
+        int fallback_kind = -1;
+        bool last_present = false;
         for (size_t i = 0; i < n; ++i) {
             nxrt::platform::GamepadRaw raw;
             if (!nxrt::platform::gamepad_poll(list[i].id, &raw)) continue;
+            const int cur_kind = static_cast<int>(list[i].kind);
+            if (cur_kind == last_active_kind) last_present = true;
+            if (fallback_kind < 0 || (fallback_kind == 0 && cur_kind > 0)) fallback_kind = cur_kind;
             // SDL's gamepad mapping can report axes but no buttons at all (a synthetic pad, or a device it has no mapping for):
             // then the unmapped mask is the only thing left, so fall back to it (HANDOVER 86.11). The bit positions differ:
             // SDL's gamepad order has BACK 4 / START 6 / LB 9 / RB 10 / L3 7 / R3 8, a device's own order is the HID one
@@ -649,20 +823,30 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
             const bool raw_mode = (m == 0 && raw.raw_buttons != 0);
             raw_buttons |= raw_mode ? raw.raw_buttons : m;
             raw_unmapped |= raw.raw_buttons;
+            const bool pad_active = (m != 0 || raw.raw_buttons != 0 ||
+                                     std::abs(raw.axes[0]) > 6000 || std::abs(raw.axes[1]) > 6000 ||
+                                     std::abs(raw.axes[2]) > 6000 || std::abs(raw.axes[3]) > 6000 ||
+                                     raw.axes[4] > 8000 || raw.axes[5] > 8000);
+            if (pad_active) { last_active_kind = cur_kind; last_present = true; }
             auto has = [&](int bit) { return (m >> bit) & 1u; };
             auto hasr = [&](int bit) { return (raw.raw_buttons >> bit) & 1u; };
+            // Context-aware face mapping synchronized with xc2::prompts:
+            // - Outside battle on Xbox/PlayStation: South=Confirm(A), East=Cancel(B), North=X, West=Y.
+            // - In battle (and always on Switch): positional diamond (East=A/Special, South=B/Bottom Art/QTE, North=X, West=Y).
+            // - Legacy [pad] label_abxy = 1 fallback: preserved whenever prompts::tick() is inactive (e.g. headless)
+            //   or [prompts] style = switch is explicitly combined with label_abxy = 1, so existing configs never silently lose A=A.
+            // Per-button rising-edge latch prevents accidental misfire while holding South/East across battle entry/exit.
+            const bool legacy_label_fallback =
+                pcfg.label_abxy && (!xc2::prompts::is_active() || pcfg.prompt_style == 0);
             auto map_face = [&](bool south, bool east, bool west, bool north) {
-                if (pcfg.label_abxy) {
-                    if (south) pb |= btn(kBtnA);
-                    if (east)  pb |= btn(kBtnB);
-                    if (west)  pb |= btn(kBtnX);
-                    if (north) pb |= btn(kBtnY);
-                } else {
-                    if (east)  pb |= btn(kBtnA);
-                    if (south) pb |= btn(kBtnB);
-                    if (north) pb |= btn(kBtnX);
-                    if (west)  pb |= btn(kBtnY);
-                }
+                if (south) phys_face |= 0x1u;
+                if (east)  phys_face |= 0x2u;
+                if (west)  phys_face |= 0x4u;
+                if (north) phys_face |= 0x8u;
+                if (south) any_south = true;
+                if (east)  any_east = true;
+                if (west)  pb |= btn(legacy_label_fallback ? kBtnX : kBtnY);
+                if (north) pb |= btn(legacy_label_fallback ? kBtnY : kBtnX);
             };
             if (raw_mode) {
                 map_face(hasr(0), hasr(1), hasr(2), hasr(3));
@@ -697,6 +881,21 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
             if (raw.axes[2] * raw.axes[2] > prx * prx) prx = raw.axes[2];
             { const int v = -raw.axes[3]; if (v * v > pry * pry) pry = v; }
         }
+        const bool legacy_label_fallback =
+            pcfg.label_abxy && (!xc2::prompts::is_active() || pcfg.prompt_style == 0);
+        const bool want_swap_ab = xc2::prompts::swap_confirm_active() || legacy_label_fallback;
+        if (any_south) {
+            if (!prev_south) south_swap_latch = want_swap_ab;
+            pb |= btn(south_swap_latch ? kBtnA : kBtnB);
+        }
+        if (any_east) {
+            if (!prev_east) east_swap_latch = want_swap_ab;
+            pb |= btn(east_swap_latch ? kBtnB : kBtnA);
+        }
+        prev_south = any_south;
+        prev_east = any_east;
+        if (!last_present) last_active_kind = -1;
+        xc2::prompts::note_pad_kind(last_active_kind >= 0 ? last_active_kind : fallback_kind);
         // What the pad reports, before anything is applied: the F1 calibration shows it and stores the rest position.
         nxrt::play::publish_raw_left_stick(static_cast<float>(px) / 32767.0f, static_cast<float>(py) / 32767.0f);
         // A worn stick rests off zero, and a radial dead zone cannot fix that: it removes the small signal but the axis
@@ -756,6 +955,18 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
         if (face & btn(kBtnX)) pb |= btn(kBtnLeft);
         if (face & btn(kBtnY)) pb |= btn(kBtnRight);
     }
+    // [prompts] style = auto follows the device used last. The play layer tracks that from its own frame hook, which this game does not
+    // have, so it would stay "keyboard" for the whole session once a key had been pressed; report it from here instead.
+    {
+        static int last = -1;
+        const bool pad_now = (pb != 0) || px != 0 || py != 0 || prx != 0 || pry != 0;
+        const bool kbm_now = (kb != 0) || mouse_moved;
+        const int dev = pad_now ? 2 : (kbm_now ? 1 : last);
+        if (dev >= 0 && dev != last) {
+            last = dev;
+            xc2::prompts::note_last_device(dev);
+        }
+    }
     const uint64_t b_all = kb | pb;
     const int sx = kx ? kx : px, sy = ky ? ky : py, rx = klx ? klx : prx, ry = kly ? kly : pry;
     // Gamepad chords for 3D Navigation (conflict-free with XC2 field controls and Minus+Plus F1 menu):
@@ -778,7 +989,30 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
         nav_pad_mask &= pb;
         nav_pad_prev = pb;
     }
-    const uint64_t menu_mask = nxrt::play::note_external_pad(b_all, sx, sy, rx, ry) | nav_pad_mask;
+    // Gamepad chords for on-the-fly leader switching (LB + physical face buttons):
+    //   LB + West  (Xbox X / Switch Y) = previous active Driver
+    //   LB + East  (Xbox B / Switch A) = next active Driver
+    //   LB + South (Xbox A / Switch B) = previous Blade (field only)
+    //   LB + North (Xbox Y / Switch X) = next Blade (field only)
+    // While LB is held in-game (not in menus), face buttons are suppressed from reaching the game until released.
+    // Off when [xc2] party_switch = false so LB+South reaches the game (e.g. moonjump cheats).
+    static xc2::party::ChordState leader_chord;
+    {
+        xc2::party::sync_enabled();
+        const uint64_t all_face = btn(kBtnA) | btn(kBtnB) | btn(kBtnX) | btn(kBtnY);
+        const bool lb_held = (pb & btn(kBtnL)) != 0;
+        const bool rb_held = (pb & btn(kBtnR)) != 0;
+        const bool party_on = xc2::party::enabled();
+        xc2::party::set_pad_modifiers(party_on && lb_held && !menu_blocked, rb_held);
+        const bool ready = party_on && !menu_blocked && xc2::party::is_chord_ready();
+        const xc2::party::CycleMode trig =
+            xc2::party::poll_leader_chord(leader_chord, ready, lb_held, phys_face, pb, all_face);
+        if (trig != xc2::party::CycleMode::None) {
+            xc2::party::request_cycle(trig);
+            NXLOG_I("party", "LB+face chord: cycle mode %d requested", static_cast<int>(trig));
+        }
+    }
+    const uint64_t menu_mask = nxrt::play::note_external_pad(b_all, sx, sy, rx, ry) | nav_pad_mask | leader_chord.pad_mask;
     if (menu_blocked) return;
     const uint64_t b = b_all & ~menu_mask;
     if (!b && !sx && !sy && !rx && !ry) return;
@@ -1128,6 +1362,64 @@ static void arm_teardown_cadence_301(uint64_t main_base, int64_t fps) {
             static_cast<long long>(fps), static_cast<long long>((fps + 59) / 60));
 }
 
+// Retail 3.0.1 manual-exposure ring-buffer clear fix (Issue #113):
+// Cutscenes and minigames (e.g. Tiger! Tiger!, Indol cutscenes) lock manual exposure each tick via
+// f_710085f420(env, val), which writes `back->ovr = 1` (+12) and `back->val = val` (+16) into the
+// write slot `*(env + 1776)`. When the render env-update pass (f_71007e1160 via virtual thunk
+// main+0x7b02c0) consumes `front->ovr == 1` (`*(env + 1768)`), it clears BOTH `front->ovr = 0` AND
+// `back->ovr = 0` (unlike neighbouring override flags at +268/+388 which only clear `front`). When
+// `front != back` in the multi-buffered env ring, clearing `back->ovr` erases the game thread's
+// next-frame override for 4 consecutive frames, making exposure oscillate 4 frames locked / 4 frames
+// auto-adapting (an 8-frame whole-screen brightness flicker). Preserve `back->ovr = 1` across
+// main+0x7b02c0 whenever `front != back` and both were 1 before the call.
+static nxrt::GuestFn g_orig_7b02c0 = nullptr;
+
+static void wrap_env_update_7b02c0(::Ctx* c) {
+    uint64_t saved_back[4] = {};
+    if (c && c->x[0] && nxrt::mem::is_mapped(c->x[0] + 16, 8)) {
+        uint64_t mgr = 0;
+        std::memcpy(&mgr, reinterpret_cast<const void*>(c->x[0] + 16), 8);
+        if (mgr && nxrt::mem::is_mapped(mgr + 288, 32)) {
+            for (int s = 0; s < 4; ++s) {
+                uint64_t env = 0;
+                std::memcpy(&env, reinterpret_cast<const void*>(mgr + 288 + s * 8), 8);
+                if (!env || !nxrt::mem::is_mapped(env + 1768, 16)) continue;
+                uint64_t front = 0, back = 0;
+                std::memcpy(&front, reinterpret_cast<const void*>(env + 1768), 8);
+                std::memcpy(&back, reinterpret_cast<const void*>(env + 1776), 8);
+                if (!front || !back || front == back) continue;
+                if (!nxrt::mem::is_mapped(front + 12, 1) || !nxrt::mem::is_mapped(back + 12, 1)) continue;
+                uint8_t f_ovr = 0, b_ovr = 0;
+                std::memcpy(&f_ovr, reinterpret_cast<const void*>(front + 12), 1);
+                std::memcpy(&b_ovr, reinterpret_cast<const void*>(back + 12), 1);
+                if (f_ovr == 1 && b_ovr == 1) saved_back[s] = back;
+            }
+        }
+    }
+    if (g_orig_7b02c0) g_orig_7b02c0(c);
+    static std::atomic<bool> logged_once{false};
+    for (int s = 0; s < 4; ++s) {
+        if (!saved_back[s]) continue;
+        uint8_t cur = 0;
+        std::memcpy(&cur, reinterpret_cast<const void*>(saved_back[s] + 12), 1);
+        if (cur == 0) {
+            const uint8_t one = 1;
+            std::memcpy(reinterpret_cast<void*>(saved_back[s] + 12), &one, 1);
+            if (!logged_once.exchange(true, std::memory_order_relaxed)) {
+                NXLOG_I("xc2", "manual_exposure: preserved back-buffer override flag against front-consume clear (#113)");
+            }
+        }
+    }
+}
+
+static void arm_manual_exposure_ring_fix_301(uint64_t main_base) {
+    g_orig_7b02c0 = nxrt::fn_lookup(main_base + 0x7b02c0ull);
+    if (g_orig_7b02c0) {
+        nxrt::fn_register(main_base + 0x7b02c0ull, wrap_env_update_7b02c0);
+        NXLOG_I("xc2", "manual_exposure: wrapped retail 3.0.1 env-update thunk at main+0x7b02c0 (#113)");
+    }
+}
+
 static void arm_frame_rate(uint64_t main_base) {
     const int64_t fps = nxrt::config_get_int("xc2", "fps", 0);
     // [nvn] present_ahead (HANDOVER 61): the guest used to be kept from leading the replay because it rewrote data the GPU was
@@ -1169,13 +1461,17 @@ static void arm_frame_rate(uint64_t main_base) {
     // The effects' particle updates (vertex shaders writing storage) stay in the capture's copy: written back, their whole ranges
     // went over the CPU's next-frame words and the waterfall mist blinked (nvn_replay.cpp, [nvn] mirror_gfx_storage_writeback).
     if (!nxrt::config_has("nvn", "mirror_gfx_storage_writeback")) nxrt::config_set("nvn", "mirror_gfx_storage_writeback", "0");
+    if (!nxrt::config_has("nvn", "early_fragment_tests")) nxrt::config_set("nvn", "early_fragment_tests", "early");
     NXLOG_I("xc2", "present_ahead = %s (auto = 1 while [nvn] mirror_capture is on, else 0; [nvn] present_ahead overrides this default)",
             nxrt::config_get_str("nvn", "present_ahead", "").c_str());
-    if (fps <= 0) return;
     const uint64_t period_addr = main_base + 0xf65a44;      // the 1/60 the vsync-period virtual loads (0x3C888889) on 3.0.0
     float old = 0.0f;
     const bool has_300_slot = nxrt::mem::is_mapped(period_addr, 4) &&
                               (std::memcpy(&old, reinterpret_cast<const void*>(period_addr), 4), std::fabs(old - (1.0f / 60.0f)) <= 1e-4f);
+    if (!has_300_slot) {
+        arm_manual_exposure_ring_fix_301(main_base);
+    }
+    if (fps <= 0) return;
     if (!has_300_slot) {
         g_fps_main_base = main_base;
         const float init_step = static_cast<float>(1.0 / static_cast<double>(fps));
@@ -1305,11 +1601,17 @@ static void arm_frame_rate(uint64_t main_base) {
     }).detach();
 }
 
+static int32_t g_boot_win_w = 0;
+static int32_t g_boot_win_h = 0;
+
 struct Xc2RenderIntent {
     int64_t mode = 0;
     int64_t rcls = 0;
     int32_t w = 2560;
     int32_t h = 1440;
+    bool ultrawide = false;
+    int32_t uw_base_w = 0;
+    int32_t uw_base_h = 0;
     bool from_quality = false;
     const char* quality_key = "";
 };
@@ -1335,17 +1637,45 @@ static Xc2RenderIntent resolve_xc2_render_intent() {
             }
             return false;
         }();
-        const int64_t explicit_mode = nxrt::config_get_int("xc2", "native_res", 0);
-        const int64_t explicit_rcls = nxrt::config_get_int("xc2", "res_class", 0);
+        int64_t explicit_mode = nxrt::config_get_int("xc2", "native_res", 0);
+        int64_t explicit_rcls = nxrt::config_get_int("xc2", "res_class", 0);
+        const std::string uw_cfg = nxrt::config_get_str("xc2", "ultrawide", "auto");
+        const bool uw_off = (uw_cfg == "off" || uw_cfg == "0" || uw_cfg == "false" || uw_cfg == "OFF" || uw_cfg == "FALSE");
+        if (!uw_off && g_boot_win_w >= 1280 && g_boot_win_h >= 720) {
+            const double asp = static_cast<double>(g_boot_win_w) / static_cast<double>(g_boot_win_h);
+            if (asp > 1.85 || asp < 1.72) {
+                double tw = static_cast<double>(g_boot_win_w);
+                double th = static_cast<double>(g_boot_win_h);
+                if (tw > 3840.0) { th *= 3840.0 / tw; tw = 3840.0; }
+                if (th > 2160.0) { tw *= 2160.0 / th; th = 2160.0; }
+                int32_t uw_w = std::clamp<int32_t>((static_cast<int32_t>(std::llround(tw)) + 8) & ~15, 640, 3840);
+                int32_t uw_h = std::clamp<int32_t>((static_cast<int32_t>(std::llround(th)) + 4) & ~7, 360, 2160);
+                r.ultrawide = true;
+                r.uw_base_w = uw_w;
+                r.uw_base_h = uw_h;
+                if (explicit_mode <= 0) explicit_mode = 2;
+                explicit_rcls = 4;
+            }
+        }
         if (explicit_mode > 0) {
             r.mode = explicit_mode;
             r.rcls = explicit_rcls;
-            const int32_t def_w = have_am_res ? am_w : 2560;
-            const int32_t def_h = have_am_res ? am_h : 1440;
+            const int32_t def_w = r.ultrawide ? r.uw_base_w : (have_am_res ? am_w : 2560);
+            const int32_t def_h = r.ultrawide ? r.uw_base_h : (have_am_res ? am_h : 1440);
             const int64_t cw = nxrt::config_get_int("xc2", "native_w", 0);
             const int64_t ch = nxrt::config_get_int("xc2", "native_h", 0);
-            r.w = cw > 0 ? static_cast<int32_t>(cw) : def_w;
-            r.h = ch > 0 ? static_cast<int32_t>(ch) : def_h;
+            const std::string q_key = nxrt::config_get_str("upscale", "render_quality", "");
+            const nxrt::RenderQualityMode* rq = nxrt::render_quality_mode(q_key.c_str());
+            if (cw <= 0 && ch <= 0 && explicit_mode == 2 && rq && rq->share > 0.0) {
+                // Honor [upscale] render_quality % when native_res=2 has no explicit native_w/native_h override (issue #94).
+                r.w = std::clamp<int32_t>(static_cast<int32_t>(std::llround(static_cast<double>(def_w) * rq->share * 0.5) * 2), 640, def_w);
+                r.h = std::clamp<int32_t>(static_cast<int32_t>(std::llround(static_cast<double>(def_h) * rq->share * 0.5) * 2), 360, def_h);
+                r.from_quality = true;
+                r.quality_key = rq->key;
+            } else {
+                r.w = cw > 0 ? static_cast<int32_t>(cw) : def_w;
+                r.h = ch > 0 ? static_cast<int32_t>(ch) : def_h;
+            }
         } else {
             r.rcls = explicit_rcls;
             r.w = am_w;
@@ -1367,12 +1697,72 @@ static bool xc2_lock_render_size() {
     return on;
 }
 
+// True when the upscaler the runtime is actually running keeps no temporal history. Only a spatial upscaler
+// needs the game's Halton(2,3) sub-pixel jitter removed: with no accumulation every frame is a resample at a
+// different sub-pixel offset, which is the wobbling moire in #94. TAAU / FSR / DLSS consume the jitter and must
+// keep it. The answer comes from the runtime's live setting (F1 hot-switches it mid-session), not from the raw
+// ini string, so the three mismatches reported in #94 - "spatial" not recognised, a case-sensitive compare, and
+// a default that disagreed with the runtime's - cannot come back.
+static bool upscaler_is_spatial() {
+    std::string up = nxrt::nvn::dlss_live_info().upscaler;
+    for (char& ch : up) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return up == "bilinear" || up == "spatial" || up == "nearest" || up == "none";
+}
+
+// Render context singleton (returned by main+0x7ccc20 / 0x7ccc30: *(uint64_t*)(main_base + 0x11c4090)).
+static uint64_t xc2_render_ctx(uint64_t main_base) {
+    const uint64_t slot = main_base + 0x11c4090ULL;
+    if (!main_base || !nxrt::mem::is_mapped(slot, 8)) return 0;
+    uint64_t ctx = 0;
+    std::memcpy(&ctx, reinterpret_cast<const void*>(slot), 8);
+    return ctx;
+}
+
+// Reads the active view slot index at ctx+0x1d54 (7508). Slot 0 is the main display view (0x71007cf984);
+// non-zero slots are secondary offscreen 3D views (0x71007cf9d4, e.g. Poppi's Chapter 2 intro / Blade
+// preview RTs whose dimensions scale relative to 1280x720).
+static bool ctx_view_index(uint64_t ctx, uint32_t* out_idx) {
+    if (!ctx || !nxrt::mem::is_mapped(ctx + 0x1d54ULL, 4)) return false;
+    uint32_t idx = 0;
+    std::memcpy(&idx, reinterpret_cast<const void*>(ctx + 0x1d54ULL), 4);
+    if (out_idx) *out_idx = idx;
+    return true;
+}
+
+static bool ctx_is_main_view(uint64_t ctx) {
+    uint32_t idx = 0;
+    if (!ctx_view_index(ctx, &idx)) return true;
+    return idx == 0;
+}
+
+static bool rtmgr_is_main_view(uint64_t rtmgr) {
+    if (!rtmgr || !nxrt::mem::is_mapped(rtmgr + 8, 8)) return true;
+    uint64_t ctx = 0;
+    std::memcpy(&ctx, reinterpret_cast<const void*>(rtmgr + 8), 8);
+    return ctx_is_main_view(ctx);
+}
+
+// Checks that the active view slot is 0 and, when available, that obj matches slot 0's per-view object
+// at *(ctx + 0x120) (ctx + 288, indexed by view_idx in main+0x7cfc5c / 0x7cfd60).
+static bool obj_is_main_view(uint64_t main_base, uint64_t obj) {
+    const uint64_t ctx = xc2_render_ctx(main_base);
+    if (!ctx_is_main_view(ctx)) return false;
+    if (obj && ctx && nxrt::mem::is_mapped(ctx + 0x120ULL, 8)) {
+        uint64_t slot0 = 0;
+        std::memcpy(&slot0, reinterpret_cast<const void*>(ctx + 0x120ULL), 8);
+        if (slot0 && obj != slot0) return false;
+    }
+    return true;
+}
+
 // ---- native resolution override (3.0.1) -------------------------------------------------------------------------------------
 // [xc2] native_res = 0 (off) | 1 (native 100%, DLSS off) | 2 (DLSS/FSR 1:1 Native AA at [xc2] native_w x native_h)
 // [xc2] native_w / native_h: target 3D render size for native_res=2 (defaults to [am] resolution, fallback 2560x1440)
 // [xc2] res_class  = 0 (auto) | 2 (force mode 5: 2560x1440) | 1 (force mode 1: 3840x2160)
 static void arm_native_res(uint64_t main_base) {
     const Xc2RenderIntent ri = resolve_xc2_render_intent();
+    static uint64_t g_nat_main_base = 0;
+    g_nat_main_base = main_base;
     static int64_t g_nat_mode = 0;
     static int64_t g_rcls = 0;
     g_nat_mode = ri.mode;
@@ -1389,15 +1779,21 @@ static void arm_native_res(uint64_t main_base) {
         const uint64_t rtmgr = c->x[0];
         int32_t d[4] = {};
         bool have_dims = false;
+        bool main_view = true;
+        uint32_t view_idx = 0;
+        bool main_rt = false;
         if (rtmgr && nxrt::mem::is_mapped(rtmgr + 8, 8)) {
             uint64_t ctx = 0;
             std::memcpy(&ctx, reinterpret_cast<const void*>(rtmgr + 8), 8);
+            const bool have_view_idx = ctx_view_index(ctx, &view_idx);
+            main_view = !have_view_idx || view_idx == 0;
             if (ctx && nxrt::mem::is_mapped(ctx + 0x5e0, 8)) {
                 uint64_t view = 0;
                 std::memcpy(&view, reinterpret_cast<const void*>(ctx + 0x5e0), 8);
                 if (view && nxrt::mem::is_mapped(view + 0x18, 16)) {
                     std::memcpy(d, reinterpret_cast<const void*>(view + 0x18), 16);
                     have_dims = (d[2] > 0 && d[3] > 0);
+                    main_rt = have_dims && main_view;
                     // Clamp dynamic-resolution drops BEFORE updating viewport info or logging rt_rebuild (#55),
                     // so locked 1280x720 runs never report or publish transient 1216x684 / 960x540 rungs.
                     static uint32_t g_pin_w = 0, g_pin_h = 0;
@@ -1410,14 +1806,14 @@ static void arm_native_res(uint64_t main_base) {
                         }
                         if (!g_pin_w && xc2_lock_render_size()) { g_pin_w = 1280; g_pin_h = 720; }
                     }
-                    if (g_nat_mode == 0 && g_pin_w && d[0] > 0 && d[1] > 0 && d[0] <= 1920 && d[1] <= 1080 &&
+                    if (main_rt && g_nat_mode == 0 && g_pin_w && d[0] > 0 && d[1] > 0 && d[0] <= 1920 && d[1] <= 1080 &&
                         (d[0] < static_cast<int32_t>(g_pin_w) || d[1] < static_cast<int32_t>(g_pin_h))) {
                         const uint32_t pinned[2] = {g_pin_w, g_pin_h};
                         std::memcpy(reinterpret_cast<void*>(view + 0x18), pinned, 8);
                         d[0] = static_cast<int32_t>(g_pin_w);
                         d[1] = static_cast<int32_t>(g_pin_h);
                     }
-                    if (have_dims && d[0] > 0 && d[1] > 0) {
+                    if (main_rt && d[0] > 0 && d[1] > 0) {
                         nxrt::nvn::set_game_viewport_info(static_cast<uint32_t>(d[0]), static_cast<uint32_t>(d[1]),
                                                           static_cast<uint32_t>(d[2]), static_cast<uint32_t>(d[3]),
                                                           g_rcls > 0, g_nat_mode == 1);
@@ -1425,13 +1821,15 @@ static void arm_native_res(uint64_t main_base) {
                     if (d[0] != last_rw || d[1] != last_rh || d[2] != last_bw || d[3] != last_bh || count < 3) {
                         last_rw = d[0]; last_rh = d[1]; last_bw = d[2]; last_bh = d[3];
                         ++count;
-                        NXLOG_I("xc2", "native_res: rt_rebuild #%d render=%dx%d base=%dx%d w1=%llu", count, d[0], d[1], d[2], d[3],
-                                static_cast<unsigned long long>(c->x[1]));
+                        char note[40] = {};
+                        if (!main_view) std::snprintf(note, sizeof(note), " (secondary view=%u, ignored)", view_idx);
+                        NXLOG_I("xc2", "native_res: rt_rebuild #%d render=%dx%d base=%dx%d w1=%llu%s", count, d[0], d[1], d[2], d[3],
+                                static_cast<unsigned long long>(c->x[1]), note);
                     }
                 }
             }
         }
-        if (g_nat_mode == 2 && rtmgr && nxrt::mem::is_mapped(rtmgr + 0x928, 4)) {
+        if (main_rt && g_nat_mode == 2 && rtmgr && nxrt::mem::is_mapped(rtmgr + 0x928, 4)) {
             const float denom = (have_dims && d[2] > 0) ? static_cast<float>(d[2]) : 3840.0f;
             const float s = (std::min)(1.0f, static_cast<float>(g_nat_w) / denom);
             std::memcpy(reinterpret_cast<void*>(rtmgr + 0x928), &s, 4);
@@ -1464,17 +1862,20 @@ static void arm_native_res(uint64_t main_base) {
         int64_t effective_rcls = rcls;
         if (rcls == 1) {
             effective_rcls = 0;
-        } else if (rcls == 3) {
+        } else if (rcls == 3 || rcls == 4) {
             effective_rcls = 2;
+            const uint32_t target_w = (rcls == 4) ? static_cast<uint32_t>(ri.uw_base_w) : 1920u;
+            const uint32_t target_h = (rcls == 4) ? static_cast<uint32_t>(ri.uw_base_h) : 1080u;
             const uint64_t dim_addr = main_base + 0xc346ccULL;
             if (nxrt::mem::is_mapped(dim_addr, 8)) {
                 uint32_t cur[2] = {};
                 std::memcpy(cur, reinterpret_cast<const void*>(dim_addr), 8);
                 if (cur[0] == 2560 && cur[1] == 1440) {
                     nxrt::mem::protect(dim_addr, 8, nxrt::mem::Prot::RW);
-                    const uint32_t target_1080[2] = {1920, 1080};
-                    std::memcpy(reinterpret_cast<void*>(dim_addr), target_1080, 8);
-                    NXLOG_I("xc2", "native_res: patched docked mode 5 base dimensions 2560x1440 -> 1920x1080");
+                    const uint32_t target_dims[2] = {target_w, target_h};
+                    std::memcpy(reinterpret_cast<void*>(dim_addr), target_dims, 8);
+                    NXLOG_I("xc2", "native_res: %spatched docked mode 5 base dimensions 2560x1440 -> %ux%u",
+                            (rcls == 4) ? "ultrawide " : "", target_w, target_h);
                 }
             }
         }
@@ -1485,17 +1886,73 @@ static void arm_native_res(uint64_t main_base) {
         NXLOG_I("xc2", "native_res: display res_class forced to %lld (effective %lld)",
                 static_cast<long long>(rcls), static_cast<long long>(effective_rcls));
     }
+    // Per-frame hook on getHaltonJitter (0x83f660, x0 = dlss_rt). Installed for every native_res mode: the jitter
+    // the game adds is the same whether or not we are driving the render size, and #94 measured it on the
+    // default native_res = 0 path, where nothing used to be hooked at all.
+    // 1) mode 2 only: when target == base (e.g. true native 4K), keep dlss_rt+28 = 0 (direct-to-swapchain
+    //    output) even if f_710084d250 re-sets mode 1/3 on a scene or display transition.
+    // 2) always: zero the Halton(2,3) sub-pixel projection jitter when the upscaler that is actually running is
+    //    spatial, and leave it alone for TAAU / FSR / DLSS, which need it.
+    nxrt::hook_add_entry(main_base + 0x83f660, [](::Ctx* c, uint64_t, void*) -> int {
+        if (g_nat_mode == 2) {
+            const uint64_t dlss_rt = c->x[0];
+            if (dlss_rt && nxrt::mem::is_mapped(dlss_rt, 88)) {
+                uint64_t ctx = 0;
+                std::memcpy(&ctx, reinterpret_cast<const void*>(dlss_rt), 8);
+                if (ctx_is_main_view(ctx) && ctx && nxrt::mem::is_mapped(ctx + 0x5e0, 8)) {
+                    uint64_t view = 0;
+                    std::memcpy(&view, reinterpret_cast<const void*>(ctx + 0x5e0), 8);
+                    if (view && nxrt::mem::is_mapped(view + 40, 8)) {
+                        int32_t bw = 0, bh = 0;
+                        std::memcpy(&bw, reinterpret_cast<const void*>(view + 40), 4);
+                        std::memcpy(&bh, reinterpret_cast<const void*>(view + 44), 4);
+                        if (bw > 0 && bh > 0 && g_nat_w >= bw && g_nat_h >= bh) {
+                            uint32_t cur_mode = 0;
+                            std::memcpy(&cur_mode, reinterpret_cast<const void*>(dlss_rt + 28), 4);
+                            if (cur_mode != 0) {
+                                const uint32_t zero32 = 0;
+                                const uint8_t one8 = 1;
+                                const uint32_t ubw = static_cast<uint32_t>(bw);
+                                const uint32_t ubh = static_cast<uint32_t>(bh);
+                                std::memcpy(reinterpret_cast<void*>(dlss_rt + 28), &zero32, 4);
+                                std::memcpy(reinterpret_cast<void*>(dlss_rt + 48), &ubw, 4);
+                                std::memcpy(reinterpret_cast<void*>(dlss_rt + 52), &ubh, 4);
+                                std::memcpy(reinterpret_cast<void*>(dlss_rt + 64), &one8, 1);
+                                uint64_t rtmgr = 0;
+                                std::memcpy(&rtmgr, reinterpret_cast<const void*>(dlss_rt + 8), 8);
+                                if (rtmgr && nxrt::mem::is_mapped(rtmgr + 2316, 4)) {
+                                    std::memcpy(reinterpret_cast<void*>(rtmgr + 2316), &zero32, 4);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (upscaler_is_spatial()) {
+            const uint64_t out = c->x[8];
+            if (out && nxrt::mem::is_mapped(out, 8)) {
+                const uint64_t zero = 0;
+                std::memcpy(reinterpret_cast<void*>(out), &zero, 8);
+            }
+            return 1;
+        }
+        return 0;
+    });
     if (mode <= 0) return;
     if (mode == 1) {
         nxrt::hook_add_entry(main_base + 0x84d230, [](::Ctx* c, uint64_t, void*) -> int {
+            if (!rtmgr_is_main_view(c->x[0])) return 0;
             c->x[0] = 0;
             return 1;
         });
         nxrt::hook_add_entry(main_base + 0x85f090, [](::Ctx* c, uint64_t, void*) -> int {
+            if (!obj_is_main_view(g_nat_main_base, c->x[0])) return 0;
             c->x[2] = 0;
             return 0;
         });
         nxrt::hook_add_entry(main_base + 0x85f3c0, [](::Ctx* c, uint64_t, void*) -> int {
+            if (!obj_is_main_view(g_nat_main_base, c->x[0])) return 0;
             const uint64_t obj = c->x[0];
             if (obj && nxrt::mem::is_mapped(obj + 0x58c, 8)) {
                 const float one = 1.0f;
@@ -1510,6 +1967,7 @@ static void arm_native_res(uint64_t main_base) {
         // input RT (t54), leaving DLSS reading a black t54. Keep f_710084d230 returning 1 so the
         // tonemapper always feeds DLSS cleanly, including at true native 4K (3840x2160).
         nxrt::hook_add_entry(main_base + 0x84d230, [](::Ctx* c, uint64_t, void*) -> int {
+            if (!rtmgr_is_main_view(c->x[0])) return 0;
             c->x[0] = 1;
             return 1;
         });
@@ -1520,7 +1978,7 @@ static void arm_native_res(uint64_t main_base) {
             const uint64_t dynres = c->x[1];
             const int32_t bw = static_cast<int32_t>(c->x[3]);
             const int32_t bh = static_cast<int32_t>(c->x[4]);
-            if (!obj || bw <= 0 || bh <= 0 || !nxrt::mem::is_mapped(obj + 0x57c, 0x40)) return 0;
+            if (!obj || bw <= 0 || bh <= 0 || !obj_is_main_view(g_nat_main_base, obj) || !nxrt::mem::is_mapped(obj + 0x57c, 0x40)) return 0;
             const int32_t tw = (std::min)(bw, g_nat_w) & ~1;
             const int32_t th = (std::min)(bh, g_nat_h) & ~1;
             const float sx = static_cast<float>(tw) / static_cast<float>(bw);
@@ -1567,7 +2025,7 @@ static void arm_native_res(uint64_t main_base) {
             const uint64_t out = c->x[1];
             const int32_t bw = static_cast<int32_t>(c->x[3]);
             const int32_t bh = static_cast<int32_t>(c->x[4]);
-            if (out && bw > 0 && bh > 0 && nxrt::mem::is_mapped(out, 8)) {
+            if (out && bw > 0 && bh > 0 && ctx_is_main_view(xc2_render_ctx(g_nat_main_base)) && nxrt::mem::is_mapped(out, 8)) {
                 const int32_t tw = (std::min)(bw, g_nat_w) & ~1;
                 const int32_t th = (std::min)(bh, g_nat_h) & ~1;
                 std::memcpy(reinterpret_cast<void*>(out), &tw, 4);
@@ -1576,87 +2034,38 @@ static void arm_native_res(uint64_t main_base) {
             }
             return 0;
         });
-        // Per-frame dlss_rt hook (0x83f660 = getHaltonJitter, x0 = dlss_rt):
-        // 1) When target == base (e.g. true native 4K 3840x2160), keep dlss_rt+28 = 0 (direct-to-swapchain
-        //    DLSS output) even if f_710084d250 re-sets mode 1/3 on a scene or display transition.
-        // 2) Zero Halton(2,3) sub-pixel projection jitter when using a spatial upscaler (bilinear),
-        //    eliminating 1-pixel building-edge wobble without affecting temporal upscalers (FSR3/TAAU).
-        nxrt::hook_add_entry(main_base + 0x83f660, [](::Ctx* c, uint64_t, void*) -> int {
-            const uint64_t dlss_rt = c->x[0];
-            if (dlss_rt && nxrt::mem::is_mapped(dlss_rt, 88)) {
-                uint64_t ctx = 0;
-                std::memcpy(&ctx, reinterpret_cast<const void*>(dlss_rt), 8);
-                if (ctx && nxrt::mem::is_mapped(ctx + 0x5e0, 8)) {
-                    uint64_t view = 0;
-                    std::memcpy(&view, reinterpret_cast<const void*>(ctx + 0x5e0), 8);
-                    if (view && nxrt::mem::is_mapped(view + 40, 8)) {
-                        int32_t bw = 0, bh = 0;
-                        std::memcpy(&bw, reinterpret_cast<const void*>(view + 40), 4);
-                        std::memcpy(&bh, reinterpret_cast<const void*>(view + 44), 4);
-                        if (bw > 0 && bh > 0 && g_nat_w >= bw && g_nat_h >= bh) {
-                            uint32_t cur_mode = 0;
-                            std::memcpy(&cur_mode, reinterpret_cast<const void*>(dlss_rt + 28), 4);
-                            if (cur_mode != 0) {
-                                const uint32_t zero32 = 0;
-                                const uint8_t one8 = 1;
-                                const uint32_t ubw = static_cast<uint32_t>(bw);
-                                const uint32_t ubh = static_cast<uint32_t>(bh);
-                                std::memcpy(reinterpret_cast<void*>(dlss_rt + 28), &zero32, 4);
-                                std::memcpy(reinterpret_cast<void*>(dlss_rt + 48), &ubw, 4);
-                                std::memcpy(reinterpret_cast<void*>(dlss_rt + 52), &ubh, 4);
-                                std::memcpy(reinterpret_cast<void*>(dlss_rt + 64), &one8, 1);
-                                uint64_t rtmgr = 0;
-                                std::memcpy(&rtmgr, reinterpret_cast<const void*>(dlss_rt + 8), 8);
-                                if (rtmgr && nxrt::mem::is_mapped(rtmgr + 2316, 4)) {
-                                    std::memcpy(reinterpret_cast<void*>(rtmgr + 2316), &zero32, 4);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            const std::string up = nxrt::config_get_str("dlss", "upscaler", "bilinear");
-            if (up == "bilinear" || up == "nearest" || up == "none") {
-                const uint64_t out = c->x[8];
-                if (out && nxrt::mem::is_mapped(out, 8)) {
-                    const uint64_t zero = 0;
-                    std::memcpy(reinterpret_cast<void*>(out), &zero, 8);
-                }
-                return 1;
-            }
-            return 0;
-        });
         nxrt::hook_add_entry(main_base + 0x85f3c0, [](::Ctx* c, uint64_t, void*) -> int {
             const uint64_t obj = c->x[0], pw = c->x[1], ph = c->x[2];
+            if (!obj_is_main_view(g_nat_main_base, obj)) return 0;
             if (pw && ph && nxrt::mem::is_mapped(pw, 4) && nxrt::mem::is_mapped(ph, 4)) {
                 int32_t bw = 0, bh = 0;
                 std::memcpy(&bw, reinterpret_cast<const void*>(pw), 4);
                 std::memcpy(&bh, reinterpret_cast<const void*>(ph), 4);
-                if (bw > 0 && bh > 0) {
-                    const int32_t tw = (std::min)(bw, g_nat_w) & ~1;
-                    const int32_t th = (std::min)(bh, g_nat_h) & ~1;
-                    std::memcpy(reinterpret_cast<void*>(pw), &tw, 4);
-                    std::memcpy(reinterpret_cast<void*>(ph), &th, 4);
-                    if (obj && nxrt::mem::is_mapped(obj + 0x58c, 8)) {
-                        const float sx = static_cast<float>(tw) / static_cast<float>(bw);
-                        const float sy = static_cast<float>(th) / static_cast<float>(bh);
-                        std::memcpy(reinterpret_cast<void*>(obj + 0x58c), &sx, 4);
-                        std::memcpy(reinterpret_cast<void*>(obj + 0x590), &sy, 4);
-                    }
+                if (bw <= 0 || bh <= 0) return 0;
+                const int32_t tw = (std::min)(bw, g_nat_w) & ~1;
+                const int32_t th = (std::min)(bh, g_nat_h) & ~1;
+                std::memcpy(reinterpret_cast<void*>(pw), &tw, 4);
+                std::memcpy(reinterpret_cast<void*>(ph), &th, 4);
+                if (obj && nxrt::mem::is_mapped(obj + 0x58c, 8)) {
+                    const float sx = static_cast<float>(tw) / static_cast<float>(bw);
+                    const float sy = static_cast<float>(th) / static_cast<float>(bh);
+                    std::memcpy(reinterpret_cast<void*>(obj + 0x58c), &sx, 4);
+                    std::memcpy(reinterpret_cast<void*>(obj + 0x590), &sy, 4);
                 }
             }
             return 1;
         });
         nxrt::hook_add_inline(main_base + 0x7cfc2c, [](::Ctx* c, uint64_t, void*) {
             // s0 was 0.5f; override to native_w / base_w (e.g. 2560/3840 = 0.6667f, or 1.0f at 1:1 native).
+            if (!ctx_is_main_view(c->x[19])) return;
             float denom = 3840.0f;
             if (c->x[19] && nxrt::mem::is_mapped(c->x[19] + 1504, 8)) {
                 uint64_t view = 0;
                 std::memcpy(&view, reinterpret_cast<const void*>(c->x[19] + 1504), 8);
-                if (view && nxrt::mem::is_mapped(view + 40, 4)) {
-                    int32_t bw = 0;
-                    std::memcpy(&bw, reinterpret_cast<const void*>(view + 40), 4);
-                    if (bw > 0) denom = static_cast<float>(bw);
+                if (view && nxrt::mem::is_mapped(view + 40, 8)) {
+                    int32_t bdims[2] = {};
+                    std::memcpy(bdims, reinterpret_cast<const void*>(view + 40), 8);
+                    if (bdims[0] > 0) denom = static_cast<float>(bdims[0]);
                 }
             }
             c->v[0].f[0] = (std::min)(1.0f, static_cast<float>(g_nat_w) / denom);
@@ -1668,6 +2077,258 @@ static void arm_native_res(uint64_t main_base) {
     } else {
         NXLOG_I("xc2", "native_res: armed mode %lld (target %dx%d)", static_cast<long long>(mode), g_nat_w, g_nat_h);
     }
+    if (ri.ultrawide) {
+        static float g_uw_aspect = 16.0f / 9.0f;
+        g_uw_aspect = static_cast<float>(ri.uw_base_w) / static_cast<float>(ri.uw_base_h);
+        nxrt::hook_add_entry(main_base + 0xbbb0c0, [](::Ctx* c, uint64_t, void*) -> int {
+            static std::atomic<bool> logged{false};
+            const uint64_t cam = c->x[0];
+            if (cam) {
+                for (const uint64_t off : {0x80ULL, 0x78ULL}) {
+                    if (!nxrt::mem::is_mapped(cam + off, 8)) continue;
+                    uint64_t info = 0;
+                    std::memcpy(&info, reinterpret_cast<const void*>(cam + off), 8);
+                    if (!info || !nxrt::mem::is_mapped(info + 0x200, 4)) continue;
+                    float asp = 0.0f;
+                    std::memcpy(&asp, reinterpret_cast<const void*>(info + 0x200), 4);
+                    if (asp >= 1.70f && asp <= 1.85f) {
+                        std::memcpy(reinterpret_cast<void*>(info + 0x200), &g_uw_aspect, 4);
+                        if (!logged.exchange(true, std::memory_order_relaxed)) {
+                            NXLOG_I("xc2", "ultrawide: patched ScnObjCam aspect %.4f -> %.4f", asp, g_uw_aspect);
+                        }
+                    }
+                }
+            }
+            return 0;
+        });
+    }
+}
+
+// ---- QTE ring render-frame interpolation (retail 3.0.1) ---------------------------------------------------------------------
+// Menu/QTE logic (main+0x1492a0 -> 0x3992f0 -> 0x3d1840) runs on the 30 Hz fixed timestep even at 60/90/120 fps, so the
+// shrinking QTE ring (POL_ring_v2, shared by Blade Special and Salvaging QTEs) only rebuilds its dynamic polygon vertices at
+// 30 Hz (every 2 frames at 60 fps, alternating 2/3 frames at 90 fps). Rather than altering the 30 Hz logic or grading clock,
+// this performs exact 1-tick PLL-smoothed visual interpolation of POL_ring_v2's vertices on every render-frame VB submit
+// (main+0x920630), reusing the game's own triple-buffered GPU VB rotation.
+static void arm_qte_ring_smooth(uint64_t main_base) {
+    if (!nxrt::config_get_bool("gfx", "qte_ring_smooth", true)) {
+        NXLOG_I("xc2", "qte ring smooth: off ([gfx] qte_ring_smooth = 0)");
+        return;
+    }
+    struct RingTrack {
+        uint64_t ring_obj = 0;
+        uint64_t gpu_mesh = 0;
+        float curr_r = 0.0f;
+        float base_r = 0.0f;
+        float vel = 0.0f;
+        float half_w = 0.0f;
+        float r_anchor = 0.0f;
+        double t_anchor = 0.0;
+        double t_logic = 0.0;
+        float last_rendered_r = 0.0f;
+        uint32_t vert_count = 0;
+        bool active = false;
+        uint8_t base_verts[32768];
+    };
+    struct State {
+        uint64_t main_base = 0;
+        std::mutex mu;
+        RingTrack tracks[8];
+        std::chrono::steady_clock::time_point epoch = std::chrono::steady_clock::now();
+        double now_sec() const {
+            return std::chrono::duration<double>(std::chrono::steady_clock::now() - epoch).count();
+        }
+    };
+    auto* st = new State();
+    st->main_base = main_base;
+
+    // 1) POL_ring_v2::setRadius (main+0x781ee0): track shrinking QTE rings on the 30 Hz logic thread.
+    nxrt::hook_add_entry(main_base + 0x781ee0, [](::Ctx* c, uint64_t, void* user) -> int {
+        auto* s = static_cast<State*>(user);
+        const uint64_t lr = c->x[30];
+        const uint64_t mb = s->main_base;
+        if (lr != mb + 0x434e10 && lr != mb + 0x4355c4 && lr != mb + 0x4356c8) return 0;
+        const uint64_t ring_obj = c->x[0];
+        if (!ring_obj) return 0;
+        const float new_r = c->v[0].f[0];
+        const double t = s->now_sec();
+
+        std::lock_guard<std::mutex> lk(s->mu);
+        RingTrack* slot = nullptr;
+        for (RingTrack& tr : s->tracks) {
+            if (tr.ring_obj == ring_obj) { slot = &tr; break; }
+        }
+        if (!slot) {
+            for (RingTrack& tr : s->tracks) {
+                if (tr.ring_obj == 0) { slot = &tr; slot->ring_obj = ring_obj; break; }
+            }
+        }
+        if (!slot) return 0;
+
+        const float dr = new_r - slot->curr_r;
+        const double dt_real = t - slot->t_logic;
+        if (slot->curr_r > 0.0f && dr < -0.0005f && dr > -0.25f && dt_real > 0.005 && dt_real < 0.12) {
+            const float inst_vel = dr * 30.0f;
+            const float prev_r = slot->curr_r;
+            if (!slot->active) {
+                // Exact 1-tick interpolation: start smoothly from prev_r (1.0) without an initial 30 Hz jump.
+                slot->vel = inst_vel;
+                slot->r_anchor = prev_r;
+                slot->t_anchor = t;
+                slot->last_rendered_r = prev_r;
+                slot->active = true;
+            } else {
+                const float expected_r = slot->r_anchor + slot->vel * static_cast<float>(t - slot->t_anchor);
+                const float err = prev_r - expected_r;
+                slot->r_anchor = expected_r + err * 0.15f;
+                slot->t_anchor = t;
+                slot->vel = (std::fabs(inst_vel - slot->vel) > 0.15f) ? inst_vel : (slot->vel * 0.8f + inst_vel * 0.2f);
+            }
+            slot->curr_r = new_r;
+        } else {
+            slot->curr_r = new_r;
+            slot->vel = 0.0f;
+            slot->r_anchor = new_r;
+            slot->t_anchor = t;
+            slot->last_rendered_r = new_r;
+            slot->active = false;
+        }
+        slot->t_logic = t;
+        return 0;
+    }, st);
+
+    // 2) After f_90e520 in POL_ring_v2 upload (main+0x77af20): snapshot 30 Hz base vertices and bind gpu_mesh.
+    nxrt::hook_add_inline(main_base + 0x77af20, [](::Ctx* c, uint64_t, void* user) {
+        auto* s = static_cast<State*>(user);
+        const uint64_t widget = c->x[19];
+        if (!widget || !nxrt::mem::is_mapped(widget + 0xc8, 8) || !nxrt::mem::is_mapped(widget + 0x108, 8)) return;
+        uint64_t gpu_mesh = 0, ring_obj = 0;
+        std::memcpy(&gpu_mesh, reinterpret_cast<const void*>(widget + 0xc8), 8);
+        std::memcpy(&ring_obj, reinterpret_cast<const void*>(widget + 0x108), 8);
+        if (!gpu_mesh || !ring_obj || !nxrt::mem::is_mapped(ring_obj + 0x50, 16)) return;
+
+        std::lock_guard<std::mutex> lk(s->mu);
+        RingTrack* slot = nullptr;
+        for (RingTrack& tr : s->tracks) {
+            if (tr.ring_obj == ring_obj) { slot = &tr; break; }
+        }
+        if (!slot) return;
+
+        slot->gpu_mesh = gpu_mesh;
+        uint32_t segs = 0;
+        float thick_base = 0.0f, thickness = 0.0f, actual_r = 0.0f;
+        std::memcpy(&segs, reinterpret_cast<const void*>(ring_obj + 0x50), 4);
+        std::memcpy(&thick_base, reinterpret_cast<const void*>(ring_obj + 0x54), 4);
+        std::memcpy(&thickness, reinterpret_cast<const void*>(ring_obj + 0x58), 4);
+        std::memcpy(&actual_r, reinterpret_cast<const void*>(ring_obj + 0x5c), 4);
+
+        const uint32_t vcnt = segs * 2u;
+        const uint64_t wslot_addr = s->main_base + 0xe8f908;
+        if (!nxrt::mem::is_mapped(wslot_addr, 4)) return;
+        int32_t write_slot = -1;
+        std::memcpy(&write_slot, reinterpret_cast<const void*>(wslot_addr), 4);
+        if (write_slot < 0 || write_slot > 2) return;
+
+        const uint64_t src_slot_addr = gpu_mesh + 0x530 + static_cast<uint64_t>(write_slot) * 8;
+        if (!nxrt::mem::is_mapped(src_slot_addr, 8)) return;
+        uint64_t src_ptr = 0;
+        std::memcpy(&src_ptr, reinterpret_cast<const void*>(src_slot_addr), 8);
+        const uint64_t bytes = static_cast<uint64_t>(vcnt) * 20u;
+        if (vcnt == 0 || bytes > sizeof(slot->base_verts) || !src_ptr || !nxrt::mem::is_mapped(src_ptr, bytes)) {
+            slot->vert_count = 0;
+            return;
+        }
+
+        std::memcpy(slot->base_verts, reinterpret_cast<const void*>(src_ptr), bytes);
+        slot->vert_count = vcnt;
+        slot->base_r = actual_r;
+        slot->half_w = thick_base * 0.5f * thickness;
+    }, st);
+
+    // 3) UI polygon VB submit (main+0x920630): write smoothly interpolated vertices on every render frame.
+    nxrt::hook_add_entry(main_base + 0x920630, [](::Ctx* c, uint64_t, void* user) -> int {
+        auto* s = static_cast<State*>(user);
+        const uint64_t gpu_mesh = c->x[0];
+        if (!gpu_mesh) return 0;
+
+        const uint64_t rslot_ptr_addr = s->main_base + 0xe71740;
+        if (!nxrt::mem::is_mapped(rslot_ptr_addr, 8)) return 0;
+        uint64_t rslot_ptr = 0;
+        std::memcpy(&rslot_ptr, reinterpret_cast<const void*>(rslot_ptr_addr), 8);
+        if (!rslot_ptr || !nxrt::mem::is_mapped(rslot_ptr, 4)) return 0;
+        int32_t render_slot = -1;
+        std::memcpy(&render_slot, reinterpret_cast<const void*>(rslot_ptr), 4);
+        if (render_slot < 0 || render_slot > 2) return 0;
+
+        const double t = s->now_sec();
+        uint32_t vcnt = 0;
+        float r0 = 0.0f, r1 = 0.0f, hw = 0.0f;
+        uint8_t local_verts[32768];
+        bool should_write = false;
+
+        {
+            std::lock_guard<std::mutex> lk(s->mu);
+            RingTrack* slot = nullptr;
+            for (RingTrack& tr : s->tracks) {
+                if (tr.gpu_mesh == gpu_mesh) { slot = &tr; break; }
+            }
+            if (!slot || !slot->active || slot->vert_count == 0) return 0;
+
+            if (t - slot->t_logic > 0.060) {
+                slot->active = false;
+                return 0;
+            }
+
+            const double dt_anchor = t - slot->t_anchor;
+            const double clamped_dt = dt_anchor < 0.0 ? 0.0 : (dt_anchor > 0.055 ? 0.055 : dt_anchor);
+            float pred = slot->r_anchor + slot->vel * static_cast<float>(clamped_dt);
+
+            const float min_safe = slot->half_w + 0.02f;
+            const float floor_r = slot->curr_r > min_safe ? slot->curr_r : min_safe;
+            if (pred < floor_r) pred = floor_r;
+            if (pred > slot->last_rendered_r) pred = slot->last_rendered_r;
+
+            r0 = slot->base_r;
+            r1 = pred;
+            hw = slot->half_w;
+            if (r0 - hw <= 0.002f || r0 + hw <= 0.002f) return 0;
+
+            vcnt = slot->vert_count;
+            std::memcpy(local_verts, slot->base_verts, static_cast<size_t>(vcnt) * 20u);
+            slot->last_rendered_r = r1;
+            should_write = true;
+        }
+
+        if (!should_write) return 0;
+
+        const uint64_t dst_slot_addr = gpu_mesh + 0x530 + static_cast<uint64_t>(render_slot) * 8;
+        if (!nxrt::mem::is_mapped(dst_slot_addr, 8) || !nxrt::mem::is_mapped(gpu_mesh + 0x430, 4)) return 0;
+        uint64_t dst_ptr = 0;
+        std::memcpy(&dst_ptr, reinterpret_cast<const void*>(dst_slot_addr), 8);
+        const uint64_t bytes = static_cast<uint64_t>(vcnt) * 20u;
+        if (!dst_ptr || !nxrt::mem::is_mapped(dst_ptr, bytes)) return 0;
+
+        const float scale_out = (r1 + hw) / (r0 + hw);
+        const float scale_in = (r1 - hw) / (r0 - hw);
+        for (uint32_t i = 0; i < vcnt; ++i) {
+            const float sc = (i & 1u) ? scale_in : scale_out;
+            uint8_t* v = local_verts + static_cast<size_t>(i) * 20u;
+            float xy[2];
+            std::memcpy(xy, v, 8);
+            xy[0] = 0.5f + (xy[0] - 0.5f) * sc;
+            xy[1] = 0.5f + (xy[1] - 0.5f) * sc;
+            std::memcpy(v, xy, 8);
+        }
+        std::memcpy(reinterpret_cast<void*>(dst_ptr), local_verts, bytes);
+
+        uint32_t flags = 0;
+        std::memcpy(&flags, reinterpret_cast<const void*>(gpu_mesh + 0x430), 4);
+        flags |= (4u << render_slot);
+        std::memcpy(reinterpret_cast<void*>(gpu_mesh + 0x430), &flags, 4);
+        return 0;
+    }, st);
+
+    NXLOG_I("xc2", "qte_ring: 1-tick render-frame interpolation armed (POL_ring_v2)");
 }
 
 // ---- delta scan (diagnostic, HANDOVER 57) -----------------------------------------------------------------------------------
@@ -1731,6 +2392,22 @@ static void arm_period_probe(uint64_t main_base) {
             last = c;
         }
     }).detach();
+}
+
+// [xc2] frame_boundary = 1 (default true): drive play-mode frame pacing and low-latency markers
+// from retail 3.0.1 ml::DevGraphNx::renderSyncSys (main+0xb8eaa0; 60 Hz, 1:1 with present).
+static void arm_frame_boundary(uint64_t main_base) {
+    if (!nxrt::config_get_bool("xc2", "frame_boundary", true)) return;
+    static std::atomic<bool> first{false};
+    const uint32_t h = nxrt::hook_add_entry(main_base + 0xb8eaa0, [](Ctx *c, uint64_t, void *) -> int {
+        if (!first.exchange(true, std::memory_order_relaxed)) {
+            NXLOG_I("xc2", "frame_boundary: first boundary tick at main+0xb8eaa0 (lr=0x%llx)",
+                    static_cast<unsigned long long>(c->x[30]));
+        }
+        nxrt::play::frame_boundary_tick();
+        return 0;
+    });
+    NXLOG_I("xc2", "frame_boundary = 1: armed at main+0xb8eaa0 (hook %u)", h);
 }
 
 // ---- graphics object scan (diagnostic, HANDOVER 57) ---------------------------------------------------------------------------
@@ -2691,6 +3368,11 @@ static bool run_shader_prepare(bool interactive, bool force, const std::string& 
 }
 
 #ifdef XC2_RT_DLL
+// The exe half (xc2_stub.cpp) carries the lifted game code and this DLL carries the runtime, so a pair from two builds
+// crashes inside the guest with a break and no explanation (issue #71: a v0.2.7-10-g8105737-dirty exe beside a newer
+// xc2_rt.dll). Both are compiled with the same XC2_BUILD_STAMP, so the stub can compare them exactly and refuse.
+extern "C" __declspec(dllexport) const char* xc2_rt_build_stamp() { return XC2_BUILD_STAMP; }
+
 extern "C" __declspec(dllexport) int xc2_rt_main(int argc, char **argv) {
 #else
 int main(int argc, char **argv) {
@@ -2768,6 +3450,8 @@ int main(int argc, char **argv) {
         }
         wd.width = win_w;
         wd.height = win_h;
+        g_boot_win_w = win_w;
+        g_boot_win_h = win_h;
         NXLOG_I("boot", "window %dx%d (%s, %s)", win_w, win_h, play_disp.window_mode.c_str(), size_src);
         if (!nxrt::platform::create_window(wd)) die("cannot create the window");
         // Paint the window background black immediately and apply a custom local .ico (if present) for the
@@ -2818,6 +3502,13 @@ int main(int argc, char **argv) {
                 ::FillRect(hdc, &rc, static_cast<HBRUSH>(::GetStockObject(BLACK_BRUSH)));
                 ::ReleaseDC(hwnd, hdc);
             }
+        }
+    } else {
+        const int hw = static_cast<int>(nxrt::config_get_int("gfx", "window_width", 0));
+        const int hh = static_cast<int>(nxrt::config_get_int("gfx", "window_height", 0));
+        if (hw >= 1280 && hh >= 720) {
+            g_boot_win_w = hw;
+            g_boot_win_h = hh;
         }
     }
     {
@@ -2876,13 +3567,17 @@ int main(int argc, char **argv) {
         po.renderer = gfx_renderer.get();
         po.window = !headless;
         po.overlay = !headless;
+        po.external_frame_boundary = nxrt::config_get_bool("xc2", "frame_boundary", true);
         nxrt::play::start(po);
         if (!headless) {
             xc2::nav::init(kMainBase);
+            xc2::prompts::set_main_base(kMainBase);
             xc2::voice::init(kMainBase);
             nxrt::play::set_hud_callback([](const nxrt::gfx::HudCanvas& c) {
                 xc2::nav::draw(c);
                 xc2::voice::draw(c);
+                xc2::party::draw_overlay(c);
+                xc2::prompts::tick();
             });
             nxrt::play::set_picker(xc2::nav::make_picker_callbacks());
         }
@@ -3041,6 +3736,8 @@ int main(int argc, char **argv) {
     if (std::getenv("XC2_MODEL_PROBE")) arm_model_probe(main_base);
     arm_frame_rate(main_base);
     arm_native_res(main_base);
+    xc2::party::arm_301(main_base);
+    arm_qte_ring_smooth(main_base);
     // XC2_BUMP_MENU_RESOURCE=<bytes>: raise the compiled-in MenuResource budget (HANDOVER 84, DIAGNOSTIC). The 3.0.0 content
     // needs more than the 76,800 KB this build was built with, and the 64 region budgets use only 5,440 MiB of the 10,642 MiB
     // heap, so there is ~5.1 GiB of slack. The midhook sits on the bl that creates the region: x1 is the size.
@@ -3062,6 +3759,7 @@ int main(int argc, char **argv) {
     }
     arm_delta_scan(main_base);
     arm_period_probe(main_base);
+    arm_frame_boundary(main_base);
     arm_obj_scan(main_base);
     arm_ns1_probe(main_base);
     arm_ns2_mem_probe(main_base);
@@ -3447,6 +4145,7 @@ int main(int argc, char **argv) {
     NXLOG_I("boot", "entering guest at 0x%llx (x1 = main thread handle 0x%x)", static_cast<unsigned long long>(entry), h);    nxrt::dispatch_call(ctx, entry);
     NXLOG_I("boot", "the entry function returned (x0 = 0x%llx)", static_cast<unsigned long long>(ctx->x[0]));
     nxrt::kernel::main_thread_release();
+    xc2::prompts::shutdown();
     nxrt::shutdown();
     return static_cast<int>(ctx->x[0] & 0xff);
 }

@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <string>
@@ -365,11 +366,13 @@ struct Overlay::Impl {
     std::atomic<int> picker_tab_delta{0};
     bool picker_restore_relative = false;
     char picker_filter[128] = {};
-    int picker_tab = 0;  // 0=All, 1=Landmarks, 2=NPCs
+    int picker_tab = 0;  // 0=All, 1=Landmarks, 2=NPCs, 3=Treasure Chests
+    bool picker_hide_opened = true;
     std::vector<PickerItem> picker_items;
     bool picker_has_pin = false;
     std::string picker_pin_name;
     double picker_last_refresh_s = -1e9;
+    std::atomic<bool> picker_needs_refresh{true};
     std::atomic<bool> want_hide{false};   // request_hide: applied at the start of the next draw (the menu runs with mu held)
 
     // The pad for the menu (set_menu_pad, on the thread that polls the pads)
@@ -486,6 +489,12 @@ struct Overlay::Impl {
     int note_peak = 0;
     bool note_visible(double now_s);
     void draw_note(const FrameInfo& f);
+    // The same progress in the window title ([nvn] compile_note_title, on by default): the bottom note is opt-in.
+    bool title_note_read = false;
+    bool title_note_enabled = true;
+    std::string title_base;      // the window title before the first progress update
+    std::string title_shown;     // the title this class last set
+    void update_title_note();
 
     // The on-screen keyboard (services_api.h swkbdui). kb_mu guards the question and its text: key events edit it on the game's main thread,
     // the pad and the mouse in draw() on the presenting thread. Lock order: mu (ImGui), then kb_mu, then the swkbdui question's own lock.
@@ -747,12 +756,12 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
     // Load crisp system CJK font (ImGui 1.92 dynamic atlas rasterizes glyphs on demand at native DPI).
     {
         bool font_loaded = false;
+        std::error_code ec;
         static const char* const kCjkFonts[] = {
             "C:\\Windows\\Fonts\\msyh.ttc",
             "C:\\Windows\\Fonts\\Deng.ttf",
             "C:\\Windows\\Fonts\\simhei.ttf",
         };
-        std::error_code ec;
         for (const char* path : kCjkFonts) {
             if (std::filesystem::exists(path, ec) && !ec) {
                 ImFontConfig fc;
@@ -761,6 +770,81 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
                     NXLOG_I(kTag, "overlay font loaded: %s", path);
                     font_loaded = true;
                     break;
+                }
+            }
+        }
+        // The face this build ships (Source Han Sans SC, SIL OFL-1.1): one pan-CJK font covers Latin, kana, Hangul and
+        // the CJK ideographs, so a machine with no Chinese or Korean system font still draws text instead of a row of
+        // '?'. It is the primary font when no system CJK face was found, and merged last otherwise - a glyph the system
+        // font has still wins, so the native look is unchanged where it is available. The package puts it in fonts/
+        // next to the exe (same convention as fonts/DejaVuSans.ttf for the shared-font service); a checkout run finds it
+        // under assets/fonts.
+        static const char* const kBundledFont = "SourceHanSansSC-Regular.otf";
+        const auto exe_dir_for_fonts = [] {
+            char b[MAX_PATH];
+            const DWORD n = GetModuleFileNameA(nullptr, b, MAX_PATH);
+            if (!n || n >= MAX_PATH) return std::filesystem::path();
+            return std::filesystem::path(std::string(b, n)).parent_path();
+        };
+        std::vector<std::filesystem::path> bundled;
+        if (const std::filesystem::path ex = exe_dir_for_fonts(); !ex.empty()) {
+            bundled.push_back(ex / "fonts" / kBundledFont);
+            bundled.push_back(ex / "assets" / "fonts" / kBundledFont);
+        }
+        bundled.push_back(std::filesystem::current_path(ec) / "assets" / "fonts" / kBundledFont);
+        if (!font_loaded) {
+            for (const auto& p : bundled) {
+                if (!std::filesystem::exists(p, ec) || ec) continue;
+                ImFontConfig fc;
+                fc.FontNo = 0;
+                if (io.Fonts->AddFontFromFileTTF(p.string().c_str(), 0.0f, &fc) != nullptr) {
+                    NXLOG_I(kTag, "overlay font loaded (bundled): %s", p.string().c_str());
+                    font_loaded = true;
+                    break;
+                }
+            }
+        }
+        // The CJK faces above carry no Hangul, so with a Korean game language every HUD string that comes from the
+        // game's own message tables (map / sub-area / landmark names) drew as a row of '?'. Merge the missing scripts
+        // into the same ImFont: a glyph the first font has still wins, and MergeMode only fills the gaps.
+        if (font_loaded) {
+            static const char* const kMergeFonts[] = {
+                "C:\\Windows\\Fonts\\malgun.ttf",   // Hangul (Korean)
+                "C:\\Windows\\Fonts\\segoeui.ttf",  // Greek / Cyrillic and the punctuation the CJK faces lack
+            };
+            for (const char* path : kMergeFonts) {
+                if (!std::filesystem::exists(path, ec) || ec) continue;
+                ImFontConfig mc;
+                mc.MergeMode = true;
+                mc.FontNo = 0;
+                if (io.Fonts->AddFontFromFileTTF(path, 0.0f, &mc) != nullptr) {
+                    NXLOG_I(kTag, "overlay font merged: %s", path);
+                }
+            }
+            // Only pay for the bundled face when the system chain cannot draw what the game ships: probe one glyph per
+            // script (Hangul syllable, kana, a common ideograph). A normal Chinese or Korean Windows covers all three,
+            // so the 16 MB font is not read at all there.
+            // NXRT_OVERLAY_FONT_BUNDLED=1 forces the bundled face on: that is how to prove it renders on a machine
+            // that happens to have every system font, and the switch to ask for when a player reports broken text.
+            const bool force_bundled = std::getenv("NXRT_OVERLAY_FONT_BUNDLED") != nullptr;
+            ImFont* primary = io.Fonts->Fonts.empty() ? nullptr : io.Fonts->Fonts[0];
+            const bool has_hangul = primary && primary->IsGlyphInFont(0xAC00);
+            const bool has_kana = primary && primary->IsGlyphInFont(0x3042);
+            const bool has_cjk = primary && primary->IsGlyphInFont(0x76F4);
+            const bool need_bundled = force_bundled || !has_hangul || !has_kana || !has_cjk;
+            NXLOG_I(kTag, "overlay font: system chain hangul=%d kana=%d cjk=%d -> bundled %s%s", has_hangul ? 1 : 0,
+                    has_kana ? 1 : 0, has_cjk ? 1 : 0, need_bundled ? "yes" : "no",
+                    force_bundled ? " (forced by NXRT_OVERLAY_FONT_BUNDLED)" : "");
+            if (need_bundled) {
+                for (const auto& p : bundled) {
+                    if (!std::filesystem::exists(p, ec) || ec) continue;
+                    ImFontConfig mc;
+                    mc.MergeMode = true;
+                    mc.FontNo = 0;
+                    if (io.Fonts->AddFontFromFileTTF(p.string().c_str(), 0.0f, &mc) != nullptr) {
+                        NXLOG_I(kTag, "overlay font merged (bundled, system faces lacked a script): %s", p.string().c_str());
+                        break;
+                    }
                 }
             }
         }
@@ -784,7 +868,7 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
     ii.Device = ctx.device->device();
     ii.QueueFamily = ctx.device->queue_family();
     ii.Queue = ctx.device->queue();
-    ii.DescriptorPoolSize = 16;
+    ii.DescriptorPoolSize = 256;
     ii.MinImageCount = 2;
     ii.ImageCount = std::max(2u, ctx.renderer->image_count());
     ii.UseDynamicRendering = true;
@@ -1867,7 +1951,7 @@ void Overlay::Impl::draw_counter(const FrameInfo& f, double now_s) {
 bool Overlay::Impl::note_visible(double now_s) {
     if (!note_read) {
         note_read = true;
-        note_enabled = nxrt::config_get_bool("nvn", "compile_note", true);
+        note_enabled = nxrt::config_get_bool("nvn", "compile_note", false);   // opt-in: the window title carries it by default
     }
     const int pending = shader_backlog();
     if (!note_enabled) return false;
@@ -1899,8 +1983,31 @@ void Overlay::Impl::draw_note(const FrameInfo& f) {
     dl->AddText(font, size, ImVec2(x0 + pad, y0 + pad), IM_COL32(255, 255, 255, 220), text);
 }
 
+void Overlay::Impl::update_title_note() {
+    if (!title_note_read) {
+        title_note_read = true;
+        title_note_enabled = nxrt::config_get_bool("nvn", "compile_note_title", true);
+    }
+    if (!title_note_enabled) return;
+    if (title_base.empty()) {
+        title_base = nxrt::platform::window_title();
+        if (title_base.empty()) return;   // no window yet: try again next frame
+    }
+    const int pending = shader_backlog();
+    std::string want = title_base;
+    if (pending > 0) {
+        char buf[256];
+        std::snprintf(buf, sizeof buf, "%s - Preparing Shaders (%d left)", title_base.c_str(), pending);
+        want = buf;
+    }
+    if (want == title_shown) return;
+    nxrt::platform::set_window_title(want.c_str());
+    title_shown = want;
+}
+
 void Overlay::draw(const FrameInfo& f) {
     Impl& s = *impl_;
+    s.update_title_note();
     if (s.want_hide.exchange(false)) set_visible(false);   // the menu asked to close during the last frame (mu is not held here)
     if (s.want_picker_close.exchange(false) && s.picker_open.load(std::memory_order_relaxed)) toggle_picker();
     const bool p_open = s.picker_open.load(std::memory_order_relaxed);
@@ -1962,15 +2069,17 @@ void Overlay::draw(const FrameInfo& f) {
     if (p_open && !kb_on) {
         PickerCallbacks pcb;
         { std::lock_guard<std::mutex> plk(s.picker_mu); pcb = s.picker_cb; }
+        const PickerStrings& ps = pcb.strings;
         const int td = s.picker_tab_delta.exchange(0, std::memory_order_relaxed);
-        if (td != 0) s.picker_tab = ((s.picker_tab + td) % 3 + 3) % 3;
+        if (td != 0) s.picker_tab = ((s.picker_tab + td) % 4 + 4) % 4;
         if (s.want_picker_clear.exchange(false, std::memory_order_relaxed) && s.picker_has_pin) {
             if (pcb.clear) pcb.clear();
             s.picker_has_pin = false;
             s.picker_pin_name.clear();
             s.want_picker_close.store(true);
         }
-        if (pcb.query && (now_s - s.picker_last_refresh_s > 0.35 || s.picker_items.empty())) {
+        if (pcb.query && (s.picker_needs_refresh.exchange(false, std::memory_order_relaxed) ||
+                          (s.picker_items.empty() && now_s - s.picker_last_refresh_s > 1.0))) {
             s.picker_items.clear();
             pcb.query(s.picker_items, s.picker_has_pin, s.picker_pin_name);
             s.picker_last_refresh_s = now_s;
@@ -1990,13 +2099,14 @@ void Overlay::draw(const FrameInfo& f) {
         ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0.337f, 0.784f, 0.980f, 0.35f));
         ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(0.337f, 0.784f, 0.980f, 0.55f));
         bool open_flag = true;
-        if (ImGui::Begin("3D 导航目标选择  [F4 / ZL+R3]", &open_flag, ImGuiWindowFlags_NoCollapse)) {
+        const std::string win_title = ps.title + "###nav_picker";
+        if (ImGui::Begin(win_title.c_str(), &open_flag, ImGuiWindowFlags_NoCollapse)) {
             if (s.picker_has_pin) {
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.55f, 0.88f, 1.0f, 1.0f));
-                ImGui::Text("◆ 当前自定义导航：%s", s.picker_pin_name.c_str());
+                ImGui::Text("◆ %s %s", ps.active_pin_prefix.c_str(), s.picker_pin_name.c_str());
                 ImGui::PopStyleColor();
                 ImGui::SameLine();
-                if (ImGui::SmallButton("[X] 恢复自动追踪任务")) {
+                if (ImGui::SmallButton(ps.clear_pin_btn.c_str())) {
                     if (pcb.clear) pcb.clear();
                     s.picker_has_pin = false;
                     s.picker_pin_name.clear();
@@ -2005,7 +2115,7 @@ void Overlay::draw(const FrameInfo& f) {
                 ImGui::Separator();
             }
             ImGui::SetNextItemWidth(-1.f);
-            ImGui::InputTextWithHint("##nav_filter", "输入关键词搜索地标 / 传送点 / NPC...", s.picker_filter, sizeof s.picker_filter);
+            ImGui::InputTextWithHint("##nav_filter", ps.search_hint.c_str(), s.picker_filter, sizeof s.picker_filter);
             auto tab_btn = [&](const char* label, int idx) {
                 const bool sel = (s.picker_tab == idx);
                 if (sel) {
@@ -2018,13 +2128,23 @@ void Overlay::draw(const FrameInfo& f) {
                 if (ImGui::Button(label)) s.picker_tab = idx;
                 ImGui::PopStyleColor(2);
             };
-            tab_btn("全部", 0);
+            tab_btn(ps.tab_all.c_str(), 0);
             ImGui::SameLine();
-            tab_btn("地标 / 传送点", 1);
+            tab_btn(ps.tab_landmarks.c_str(), 1);
             ImGui::SameLine();
-            tab_btn("NPC", 2);
+            tab_btn(ps.tab_npcs.c_str(), 2);
             ImGui::SameLine();
-            ImGui::TextDisabled("  [L / R 切换]");
+            tab_btn(ps.tab_chests.c_str(), 3);
+            ImGui::SameLine();
+            ImGui::TextDisabled("%s", ps.tab_switch_hint.c_str());
+
+            bool has_chests = false;
+            for (const auto& it : s.picker_items) {
+                if (it.group == 2) { has_chests = true; break; }
+            }
+            if (s.picker_tab == 3 || has_chests) {
+                ImGui::Checkbox(ps.hide_opened_chests.c_str(), &s.picker_hide_opened);
+            }
             ImGui::Separator();
 
             std::string flt = s.picker_filter;
@@ -2035,6 +2155,8 @@ void Overlay::draw(const FrameInfo& f) {
                 for (const auto& it : s.picker_items) {
                     if (s.picker_tab == 1 && it.group != 0) continue;
                     if (s.picker_tab == 2 && it.group != 1) continue;
+                    if (s.picker_tab == 3 && it.group != 2) continue;
+                    if (it.group == 2 && s.picker_hide_opened && it.status == 2) continue;
                     if (!flt.empty()) {
                         std::string nl = it.name;
                         for (char& ch : nl) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -2042,12 +2164,20 @@ void Overlay::draw(const FrameInfo& f) {
                     }
                     ++shown;
                     ImGui::PushID(static_cast<int>(it.id & 0x7FFFFFFFu));
-                    const char* badge = (it.group == 0) ? "◆ " : "● ";
-                    const std::string row_label = std::string(badge) + it.name;
+                    const char* badge = (it.group == 0) ? "◆ " : (it.group == 1) ? "● " : "★ ";
+                    std::string row_label = std::string(badge) + it.name;
+                    if (it.group == 2) {
+                        if (it.status == 2) row_label += "  [" + ps.status_opened + "]";
+                        else if (it.status == 3) row_label += "  [" + ps.status_unknown + "]";
+                        else if (it.status == 1 && !s.picker_hide_opened) row_label += "  [" + ps.status_unopened + "]";
+                    }
+                    const bool dimmed = (it.group == 2 && it.status == 2);
+                    if (dimmed) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.65f, 0.72f, 0.78f, 0.58f));
                     if (ImGui::Selectable(row_label.c_str(), false, ImGuiSelectableFlags_SpanAllColumns)) {
                         if (pcb.select) pcb.select(it.id);
                         s.want_picker_close.store(true);
                     }
+                    if (dimmed) ImGui::PopStyleColor();
                     if (!it.detail.empty()) {
                         const float dw = ImGui::CalcTextSize(it.detail.c_str()).x;
                         ImGui::SameLine(std::max(10.f, ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - dw - 8.f));
@@ -2055,11 +2185,11 @@ void Overlay::draw(const FrameInfo& f) {
                     }
                     ImGui::PopID();
                 }
-                if (shown == 0) ImGui::TextDisabled("当前地图没有匹配的地标或 NPC");
+                if (shown == 0) ImGui::TextDisabled("%s", ps.empty_list.c_str());
             }
             ImGui::EndChild();
             ImGui::Separator();
-            ImGui::TextDisabled("[A/Enter] 导航   [L/R] 切换分类   [X] 清除自定义   [B/Esc/ZL+R3] 关闭");
+            ImGui::TextDisabled("%s", ps.footer_hint.c_str());
         }
         ImGui::End();
         ImGui::PopStyleColor(7);
@@ -2158,6 +2288,7 @@ void Overlay::toggle_picker() {
     const bool now_open = !s.picker_open.load(std::memory_order_relaxed);
     s.picker_open.store(now_open, std::memory_order_relaxed);
     if (now_open) {
+        s.picker_needs_refresh.store(true, std::memory_order_relaxed);
         s.picker_last_refresh_s = -1e9;
         s.picker_restore_relative = platform::has_window() && platform::relative_mouse();
         if (s.picker_restore_relative) platform::set_relative_mouse(false);
@@ -2176,8 +2307,9 @@ bool Overlay::picker_open() const {
     return impl_ && impl_->picker_open.load(std::memory_order_relaxed);
 }
 
-uint64_t Overlay::create_hud_texture_bc3(uint32_t w, uint32_t h, const void* bc3_linear, size_t bytes) {
-    if (!impl_ || !impl_->backend_ready || !impl_->ctx.device || !bc3_linear || w < 4 || h < 4) return 0;
+uint64_t Overlay::create_hud_texture_bc(uint32_t w, uint32_t h, const void* linear, size_t bytes,
+                                        uint32_t vk_format, const char* label) {
+    if (!impl_ || !impl_->backend_ready || !impl_->ctx.device || !linear || w < 4 || h < 4) return 0;
     const size_t expected = static_cast<size_t>((w + 3u) / 4u) * static_cast<size_t>((h + 3u) / 4u) * 16ull;
     if (bytes < expected) return 0;
 
@@ -2198,16 +2330,16 @@ uint64_t Overlay::create_hud_texture_bc3(uint32_t w, uint32_t h, const void* bc3
     }
 
     gfx::ImageDesc id;
-    id.format = VK_FORMAT_BC3_UNORM_BLOCK;
+    id.format = static_cast<VkFormat>(vk_format);
     id.width = w;
     id.height = h;
     id.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    id.name = "hud_bc3_atlas";
+    id.name = "hud_bc_atlas";
     gfx::Image img;
     if (dev.create_image(id, &img) != VK_SUCCESS) return 0;
 
     gfx::Buffer staging;
-    if (dev.create_buffer(expected, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, gfx::MemoryUse::Upload, &staging, "hud_bc3_stage") != VK_SUCCESS) {
+    if (dev.create_buffer(expected, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, gfx::MemoryUse::Upload, &staging, "hud_bc_stage") != VK_SUCCESS) {
         dev.destroy_image(img);
         return 0;
     }
@@ -2216,7 +2348,7 @@ uint64_t Overlay::create_hud_texture_bc3(uint32_t w, uint32_t h, const void* bc3
         dev.destroy_image(img);
         return 0;
     }
-    std::memcpy(staging.mapped, bc3_linear, expected);
+    std::memcpy(staging.mapped, linear, expected);
     dev.flush_buffer(staging);
 
     dev.submit_once([&](VkCommandBuffer cb) {
@@ -2255,8 +2387,16 @@ uint64_t Overlay::create_hud_texture_bc3(uint32_t w, uint32_t h, const void* bc3
         return 0;
     }
     s.hud_textures.push_back({img, ds});
-    NXLOG_I(kTag, "uploaded HUD BC3 texture %ux%u (%zu KiB)", w, h, expected / 1024u);
+    NXLOG_I(kTag, "uploaded HUD %s texture %ux%u (%zu KiB)", label, w, h, expected / 1024u);
     return reinterpret_cast<uint64_t>(ds);
+}
+
+uint64_t Overlay::create_hud_texture_bc3(uint32_t w, uint32_t h, const void* bc3_linear, size_t bytes) {
+    return create_hud_texture_bc(w, h, bc3_linear, bytes, static_cast<uint32_t>(VK_FORMAT_BC3_UNORM_BLOCK), "BC3");
+}
+
+uint64_t Overlay::create_hud_texture_bc7(uint32_t w, uint32_t h, const void* bc7_linear, size_t bytes) {
+    return create_hud_texture_bc(w, h, bc7_linear, bytes, static_cast<uint32_t>(VK_FORMAT_BC7_UNORM_BLOCK), "BC7");
 }
 
 }  // namespace nxrt::gfx

@@ -87,8 +87,10 @@ struct LowLatency::Impl {
     bool running() const { return active || ft::on(); }     // the frame trace (S18 latency probe) also keeps the frame ids
 
     void marker(VkLatencyMarkerNV m, uint64_t id) {
-        if (!reflex || !swapchain || !mode_set) return;
-        std::lock_guard<std::mutex> ql(dev->queue_mutex());      // never called with the queue lock held
+        if (!reflex || !dev || dev->device_lost()) return;
+        std::lock_guard<std::mutex> ql(dev->queue_mutex());      // lock order: queue, then mu
+        std::lock_guard<std::mutex> lk(mu);
+        if (!reflex || !swapchain || !mode_set || dev->device_lost()) return;
         VkSetLatencyMarkerInfoNV mi = {VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV};
         mi.presentID = id;
         mi.marker = m;
@@ -96,6 +98,7 @@ struct LowLatency::Impl {
     }
 
     void antilag_update(VkAntiLagStageAMD stage, uint64_t id) {
+        if (!dev || dev->device_lost()) return;
         VkAntiLagPresentationInfoAMD pi = {VK_STRUCTURE_TYPE_ANTI_LAG_PRESENTATION_INFO_AMD};
         pi.stage = stage;
         pi.frameIndex = id;
@@ -107,23 +110,22 @@ struct LowLatency::Impl {
     }
 
     void poll_reports() {
-        if (!reflex || !swapchain || !mode_set) return;
+        if (!reflex || !dev || dev->device_lost()) return;
         const uint64_t t = now_us();
         if (t - last_report_us < 200000) return;       // five polls a second are plenty
         last_report_us = t;
         VkGetLatencyMarkerInfoNV gi = {VK_STRUCTURE_TYPE_GET_LATENCY_MARKER_INFO_NV};
         gi.timingCount = 0;
         gi.pTimings = nullptr;
+        std::vector<VkLatencyTimingsFrameReportNV> v;
         {
-            std::lock_guard<std::mutex> ql(dev->queue_mutex());
+            std::lock_guard<std::mutex> ql(dev->queue_mutex());  // lock order: queue, then mu
+            std::lock_guard<std::mutex> lk(mu);
+            if (!reflex || !swapchain || !mode_set || dev->device_lost()) return;
             vkGetLatencyTimingsNV(dev->device(), swapchain, &gi);
-        }
-        if (gi.timingCount == 0) return;
-        std::vector<VkLatencyTimingsFrameReportNV> v(gi.timingCount);
-        for (auto& f : v) f = {VK_STRUCTURE_TYPE_LATENCY_TIMINGS_FRAME_REPORT_NV};
-        gi.pTimings = v.data();
-        {
-            std::lock_guard<std::mutex> ql(dev->queue_mutex());
+            if (gi.timingCount == 0) return;
+            v.assign(gi.timingCount, {VK_STRUCTURE_TYPE_LATENCY_TIMINGS_FRAME_REPORT_NV});
+            gi.pTimings = v.data();
             vkGetLatencyTimingsNV(dev->device(), swapchain, &gi);
         }
         double sum_gpu = 0, sum_sp = 0;
@@ -199,7 +201,10 @@ LowLatency::LowLatency(gfx::Device& dev) : impl_(new Impl) {
     s.ab_period_s = config_get_double("latency", "ab_toggle_s", 0.0);     // test aid, not a user setting
     if (s.ab_period_s > 0) s.ab_next_ns = FrameLimiter::now_ns() + static_cast<uint64_t>(s.ab_period_s * 1e9);
     s.active = enabled_ || s.paced || s.cfg.log_timings;
-    NXLOG_I(kTag, "frame pacing: %s (frames_ahead %d)", pace_in_main() ? "limiter at the frame boundary" : "limiter in the present call", s.cfg.frames_ahead);
+    // What the game asks for, not what it gets: whether the boundary can actually pace depends on the game naming a frame update,
+    // which play mode only knows later (play.cpp logs the effective one when it installs the hook).
+    NXLOG_I(kTag, "frame pacing: %s (frames_ahead %d)", pace_in_main() ? "limiter in the main loop, at the frame boundary" : "limiter in the present call",
+            s.cfg.frames_ahead);
     if (enabled_) {
         s.sci.latencyModeEnable = s.reflex ? VK_TRUE : VK_FALSE;
         if (s.reflex) {
@@ -304,30 +309,34 @@ void LowLatency::sim_begin() {
         if (gpu_back >= 0 && s.paced && s.live_on && lp && FrameLimiter::now_ns() - lp < 250000000ull)
             if (auto fn = g_gpu_wait_fn.load()) fn(gpu_back, 50ull * 1000 * 1000);
     }
-    VkSwapchainKHR sc;
-    bool ready;
-    {
-        std::unique_lock<std::mutex> lk(s.mu);
-        sc = s.swapchain;
-        ready = s.mode_set;
-    }
-    if (s.reflex && sc && ready && s.live_on) {
+    if (s.dev && s.dev->device_lost()) return;
+    if (s.reflex && s.live_on && s.dev && !s.dev->device_lost()) {
         VkLatencySleepInfoNV si = {VK_STRUCTURE_TYPE_LATENCY_SLEEP_INFO_NV};
         si.signalSemaphore = s.sleep_sem;
         si.value = ++s.sleep_value;
-        VkResult sr;
+        VkResult sr = VK_INCOMPLETE;
         {
-            std::lock_guard<std::mutex> ql(s.dev->queue_mutex());     // returns at once; the wait below is what blocks
-            sr = vkLatencySleepNV(s.dev->device(), sc, &si);
+            std::lock_guard<std::mutex> ql(s.dev->queue_mutex());     // lock order: queue, then mu (keeps swapchain live across call)
+            std::lock_guard<std::mutex> lk(s.mu);
+            if (s.reflex && s.swapchain && s.mode_set && s.live_on && !s.dev->device_lost()) {
+                sr = vkLatencySleepNV(s.dev->device(), s.swapchain, &si);
+                if (sr == VK_ERROR_DEVICE_LOST) {
+                    s.dev->note_device_lost(sr, "LowLatency::sim_begin(vkLatencySleepNV)");
+                    s.reflex = false;
+                }
+            }
         }
-        if (sr == VK_SUCCESS) {
+        if (sr == VK_SUCCESS && !s.dev->device_lost()) {
             VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
             wi.semaphoreCount = 1;
             wi.pSemaphores = &s.sleep_sem;
             wi.pValues = &si.value;
-            vkWaitSemaphores(s.dev->device(), &wi, 100ull * 1000 * 1000);   // never longer than 100 ms, whatever the driver does
+            const VkResult wr = vkWaitSemaphores(s.dev->device(), &wi, 100ull * 1000 * 1000);   // never longer than 100 ms, whatever the driver does
+            if (wr == VK_ERROR_DEVICE_LOST) {
+                s.dev->note_device_lost(wr, "LowLatency::sim_begin(vkWaitSemaphores)");
+            }
         }
-    } else if (s.antilag && s.live_on) {
+    } else if (s.antilag && s.live_on && s.dev && !s.dev->device_lost()) {
         s.antilag_update(VK_ANTI_LAG_STAGE_INPUT_AMD, id);
     }
     const double slept = ms_since(t0);

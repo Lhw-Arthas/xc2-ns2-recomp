@@ -71,11 +71,10 @@ a habit. The rules that go with it:
 ```powershell
 pwsh -File third_party\fefw-recomp\tools\textures\scripts\fetch_third_party.ps1   # once
 # two cmake configures, see QUICKSTART section 3
-.\tools\build\build.ps1 -Exefs xc2\game\xc2ns301 -Run:$false `
+.\tools\build\build.ps1 -Exefs xc2\game\xc2ns301 -Run:$false -LiftOnly `
     -Modules 'main,sdk,subsdk0,subsdk1,subsdk2,subsdk3,rtld' `
     -LiftDir xc2\build\301\lift -ObjDir xc2\build\301\obj -LibDir xc2\build\301\lib
-.\tools\build\build-boot.ps1 -Exefs xc2\game\xc2ns301 -OutDir xc2\build\301\boot `
-    -LibDir xc2\build\301\lib -MainLib xc2\build\301\lib\main.lib -Defines XC2_MODULES_7
+.\tools\build\build-release.ps1      # xc2_rt.dll + the Zig-linked xc2_boot.exe -> xc2\build\release
 .\tools\run\play-301.cmd -60
 ```
 
@@ -103,6 +102,14 @@ python tools/ci/check_invariants.py     # no private paths, no game data, ASCII 
 The second one also runs as a git hook (`pwsh -File tools/ci/install-git-hooks.ps1` installs it) and in CI.
 If you change a file under `third_party/fefw-recomp/`, add the change to that directory's `MODIFICATIONS.md`
 — GPL-3.0 requires a modification notice.
+
+**The prose is public too, and the checks above never see it.** Commit messages and the PR body are read by
+people who do not have this machine: no `docs/internal/`, no `work/` paths, no absolute paths, and no
+"prerequisite that lives outside the repository" — if the build needs a file that is not in the tree, script it
+or say plainly that it is a known limitation.
+
+A PR body is not a file you can edit: change it through the API, then **read it back and scan it**. A local copy
+that looks right proves nothing.
 
 ## If you have the maintainer's local tree (`docs/internal/`)
 
